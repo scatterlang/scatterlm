@@ -1,0 +1,37 @@
+# Model management for ScatterLM
+# Wrapper around llama.cpp FFI
+
+# Model handle - device-local only
+@scopes:device
+type LLMModel struct {
+  path string
+  vocabSize int
+  nLayers int
+  nCtx int
+}
+
+# Load model from GGUF file
+@scopes:device
+func loadModel(path string, nGpuLayers int, nCtx int) LLMModel {
+  # FFI: llamacpp.loadModel(path, nGpuLayers)
+  # For now, return mock data
+  return LLMModel{
+    path: path,
+    vocabSize: 32000,
+    nLayers: 32,
+    nCtx: nCtx
+  }
+}
+
+# Free model resources
+@scopes:device
+func freeModel(model LLMModel) {
+  # FFI: llamacpp.freeModel(model.handle)
+  print("Freeing model: " + model.path)
+}
+
+# Get model info
+@scopes:device
+func getModelInfo(model LLMModel) string {
+  return "Model: " + model.path + ", Vocab: " + toString(model.vocabSize) + ", Layers: " + toString(model.nLayers)
+}

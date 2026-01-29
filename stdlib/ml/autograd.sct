@@ -1,0 +1,735 @@
+# Scatter Automatic Differentiation (Autograd)
+# Compute gradients automatically for neural network training
+
+# Note: Imports commented out to avoid missing module errors
+# import stdlib/ml/tensor_ops
+# import stdlib/core/math
+# For now, we assume these types are available: Tensor, zeros, etc.
+
+# =============================================================================
+# Computational Graph
+# =============================================================================
+
+# Node in the computational graph
+type GraphNode struct {
+  id int
+  value Tensor
+  grad Tensor
+  op string           # Operation that created this node
+  inputs []int        # Input node IDs
+  requiresGrad bool
+}
+
+# Computational graph
+type ComputeGraph struct {
+  nodeIds []int          # Node IDs (parallel array key)
+  nodes []GraphNode      # Node data (parallel array value)
+  nextId int
+  tape []int             # Topological order for backprop
+}
+
+# Create new computational graph
+func newGraph() ComputeGraph {
+  return ComputeGraph{
+    nodeIds: []int{},
+    nodes: []GraphNode{},
+    nextId: 0,
+    tape: []int{}
+  }
+}
+
+# Helper: Find node by ID in graph
+func findNode(graph ComputeGraph, id int) GraphNode {
+  i := 0
+  while i < len(graph.nodeIds) {
+    if graph.nodeIds[i] == id {
+      return graph.nodes[i]
+    }
+    i = i + 1
+  }
+  # Node not found - return empty node
+  return GraphNode{
+    id: -1,
+    value: zeros([]int{0}),
+    grad: zeros([]int{0}),
+    op: "",
+    inputs: []int{},
+    requiresGrad: false
+  }
+}
+
+# Helper: Update node in graph
+func updateNode(graph ComputeGraph, id int, node GraphNode) ComputeGraph {
+  i := 0
+  while i < len(graph.nodeIds) {
+    if graph.nodeIds[i] == id {
+      graph.nodes[i] = node
+      return graph
+    }
+    i = i + 1
+  }
+  # Node not found - add it
+  graph.nodeIds = append(graph.nodeIds, id)
+  graph.nodes = append(graph.nodes, node)
+  return graph
+}
+
+# =============================================================================
+# Variable (Tensor with Gradient Tracking)
+# =============================================================================
+
+type Variable struct {
+  id int
+  data Tensor
+  grad Tensor
+  requiresGrad bool
+  graph ComputeGraph
+}
+
+# Create variable from tensor
+func variable(data Tensor, requiresGrad bool) Variable {
+  graph := newGraph()
+
+  node := GraphNode{
+    id: 0,
+    value: data,
+    grad: zeros(data.shape.dims),
+    op: "input",
+    inputs: []int{},
+    requiresGrad: requiresGrad
+  }
+
+  graph = updateNode(graph, 0, node)
+  graph.nextId = 1
+
+  return Variable{
+    id: 0,
+    data: data,
+    grad: zeros(data.shape.dims),
+    requiresGrad: requiresGrad,
+    graph: graph
+  }
+}
+
+# Get gradient of variable
+func getGrad(v Variable) Tensor {
+  node := findNode(v.graph, v.id)
+  return node.grad
+}
+
+# Zero gradients
+func zeroGrad(v Variable) Variable {
+  v.grad = zeros(v.data.shape.dims)
+
+  # Also zero all nodes in graph (parallel arrays)
+  i := 0
+  while i < len(v.graph.nodeIds) {
+    node := v.graph.nodes[i]
+    node.grad = zeros(node.value.shape.dims)
+    v.graph.nodes[i] = node
+    i = i + 1
+  }
+
+  return v
+}
+
+# =============================================================================
+# Forward Operations
+# =============================================================================
+
+# Add two variables
+func add(a Variable, b Variable) Variable {
+  # Forward pass
+  result := addTensor(a.data, b.data)
+
+  # Create new node
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "add",
+    inputs: []int{a.id, b.id},
+    requiresGrad: a.requiresGrad || b.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Multiply two variables (element-wise)
+func mul(a Variable, b Variable) Variable {
+  result := mulTensor(a.data, b.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "mul",
+    inputs: []int{a.id, b.id},
+    requiresGrad: a.requiresGrad || b.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Matrix multiplication
+func matmul(a Variable, b Variable) Variable {
+  result := matmulTensor(a.data, b.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "matmul",
+    inputs: []int{a.id, b.id},
+    requiresGrad: a.requiresGrad || b.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# ReLU activation
+func reluVar(a Variable) Variable {
+  result := reluTensor(a.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "relu",
+    inputs: []int{a.id},
+    requiresGrad: a.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Sigmoid activation
+func sigmoidVar(a Variable) Variable {
+  result := sigmoidTensor(a.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "sigmoid",
+    inputs: []int{a.id},
+    requiresGrad: a.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Tanh activation
+func tanhVar(a Variable) Variable {
+  result := tanhTensor(a.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "tanh",
+    inputs: []int{a.id},
+    requiresGrad: a.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Softmax
+func softmaxVar(a Variable) Variable {
+  result := softmaxTensor(a.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "softmax",
+    inputs: []int{a.id},
+    requiresGrad: a.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Sum reduction
+func sumVar(a Variable) Variable {
+  result := sumTensor(a.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "sum",
+    inputs: []int{a.id},
+    requiresGrad: a.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# Mean reduction
+func meanVar(a Variable) Variable {
+  result := meanTensor(a.data)
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "mean",
+    inputs: []int{a.id},
+    requiresGrad: a.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+# =============================================================================
+# Backward Pass (Backpropagation)
+# =============================================================================
+
+# Compute gradients by backpropagation
+func backward(v Variable) Variable {
+  # Initialize gradient of output to 1.0
+  node := findNode(v.graph, v.id)
+  node.grad = ones(node.value.shape.dims)
+  v.graph = updateNode(v.graph, v.id, node)
+
+  # Reverse tape (topological order) - convert for loop to while
+  i := len(v.graph.tape) - 1
+  while i >= 0 {
+    nodeId := v.graph.tape[i]
+    currentNode := findNode(v.graph, nodeId)
+
+    if !currentNode.requiresGrad {
+      i = i - 1
+      continue
+    }
+
+    # Backpropagate through operation
+    if currentNode.op == "add" {
+      backwardAdd(v.graph, currentNode)
+    } else if currentNode.op == "mul" {
+      backwardMul(v.graph, currentNode)
+    } else if currentNode.op == "matmul" {
+      backwardMatmul(v.graph, currentNode)
+    } else if currentNode.op == "relu" {
+      backwardReLU(v.graph, currentNode)
+    } else if currentNode.op == "sigmoid" {
+      backwardSigmoid(v.graph, currentNode)
+    } else if currentNode.op == "tanh" {
+      backwardTanh(v.graph, currentNode)
+    } else if currentNode.op == "softmax" {
+      backwardSoftmax(v.graph, currentNode)
+    } else if currentNode.op == "sum" {
+      backwardSum(v.graph, currentNode)
+    } else if currentNode.op == "mean" {
+      backwardMean(v.graph, currentNode)
+    }
+
+    i = i - 1
+  }
+
+  # Copy gradient to variable (using findNode for parallel arrays)
+  inputNode := findNode(v.graph, 0)
+  v.grad = inputNode.grad
+
+  return v
+}
+
+# =============================================================================
+# Backward Operations
+# =============================================================================
+
+# Backward pass for addition: ∂L/∂a = ∂L/∂out, ∂L/∂b = ∂L/∂out
+func backwardAdd(graph ComputeGraph, node GraphNode) {
+  inputA := graph.nodes[node.inputs[0]]
+  inputB := graph.nodes[node.inputs[1]]
+
+  # Accumulate gradients
+  inputA.grad = addTensor(inputA.grad, node.grad)
+  inputB.grad = addTensor(inputB.grad, node.grad)
+
+  graph.nodes[node.inputs[0]] = inputA
+  graph.nodes[node.inputs[1]] = inputB
+}
+
+# Backward pass for multiplication: ∂L/∂a = ∂L/∂out * b, ∂L/∂b = ∂L/∂out * a
+func backwardMul(graph ComputeGraph, node GraphNode) {
+  inputA := graph.nodes[node.inputs[0]]
+  inputB := graph.nodes[node.inputs[1]]
+
+  # ∂L/∂a = ∂L/∂out * b
+  gradA := mulTensor(node.grad, inputB.value)
+  # ∂L/∂b = ∂L/∂out * a
+  gradB := mulTensor(node.grad, inputA.value)
+
+  inputA.grad = addTensor(inputA.grad, gradA)
+  inputB.grad = addTensor(inputB.grad, gradB)
+
+  graph.nodes[node.inputs[0]] = inputA
+  graph.nodes[node.inputs[1]] = inputB
+}
+
+# Backward pass for matmul: ∂L/∂A = ∂L/∂out @ B^T, ∂L/∂B = A^T @ ∂L/∂out
+func backwardMatmul(graph ComputeGraph, node GraphNode) {
+  inputA := graph.nodes[node.inputs[0]]
+  inputB := graph.nodes[node.inputs[1]]
+
+  # ∂L/∂A = ∂L/∂out @ B^T
+  bT := transposeTensor(inputB.value)
+  gradA := matmulTensor(node.grad, bT)
+
+  # ∂L/∂B = A^T @ ∂L/∂out
+  aT := transposeTensor(inputA.value)
+  gradB := matmulTensor(aT, node.grad)
+
+  inputA.grad = addTensor(inputA.grad, gradA)
+  inputB.grad = addTensor(inputB.grad, gradB)
+
+  graph.nodes[node.inputs[0]] = inputA
+  graph.nodes[node.inputs[1]] = inputB
+}
+
+# Backward pass for ReLU: ∂L/∂x = ∂L/∂out * (x > 0)
+func backwardReLU(graph ComputeGraph, node GraphNode) {
+  input := graph.nodes[node.inputs[0]]
+
+  # ReLU gradient: 1 if x > 0, else 0
+  mask := zeros(input.value.shape.dims)
+  i := 0
+  while i < input.value.shape.size {
+    if input.value.data[i] > 0.0 {
+      mask.data[i] = 1.0
+    }
+    i = i + 1
+  }
+
+  gradInput := mulTensor(node.grad, mask)
+  input.grad = addTensor(input.grad, gradInput)
+
+  graph.nodes[node.inputs[0]] = input
+}
+
+# Backward pass for Sigmoid: ∂L/∂x = ∂L/∂out * sigmoid(x) * (1 - sigmoid(x))
+func backwardSigmoid(graph ComputeGraph, node GraphNode) {
+  input := graph.nodes[node.inputs[0]]
+
+  # Sigmoid gradient: σ(x) * (1 - σ(x))
+  sigmoidOut := node.value
+  gradFactor := zeros(sigmoidOut.shape.dims)
+
+  i := 0
+  while i < sigmoidOut.shape.size {
+    s := sigmoidOut.data[i]
+    gradFactor.data[i] = s * (1.0 - s)
+    i = i + 1
+  }
+
+  gradInput := mulTensor(node.grad, gradFactor)
+  input.grad = addTensor(input.grad, gradInput)
+
+  graph.nodes[node.inputs[0]] = input
+}
+
+# Backward pass for Tanh: ∂L/∂x = ∂L/∂out * (1 - tanh²(x))
+func backwardTanh(graph ComputeGraph, node GraphNode) {
+  input := graph.nodes[node.inputs[0]]
+
+  # Tanh gradient: 1 - tanh²(x)
+  tanhOut := node.value
+  gradFactor := zeros(tanhOut.shape.dims)
+
+  i := 0
+  while i < tanhOut.shape.size {
+    t := tanhOut.data[i]
+    gradFactor.data[i] = 1.0 - t * t
+    i = i + 1
+  }
+
+  gradInput := mulTensor(node.grad, gradFactor)
+  input.grad = addTensor(input.grad, gradInput)
+
+  graph.nodes[node.inputs[0]] = input
+}
+
+# Backward pass for Softmax (simplified)
+func backwardSoftmax(graph ComputeGraph, node GraphNode) {
+  input := graph.nodes[node.inputs[0]]
+
+  # Softmax Jacobian is complex, use simplified version
+  # For classification, typically used with cross-entropy which simplifies
+  gradInput := node.grad
+
+  input.grad = addTensor(input.grad, gradInput)
+  graph.nodes[node.inputs[0]] = input
+}
+
+# Backward pass for Sum: broadcast gradient
+func backwardSum(graph ComputeGraph, node GraphNode) {
+  input := graph.nodes[node.inputs[0]]
+
+  # Sum reduces to scalar, so broadcast gradient back
+  gradInput := zeros(input.value.shape.dims)
+
+  i := 0
+  while i < input.value.shape.size {
+    gradInput.data[i] = node.grad.data[0]
+    i = i + 1
+  }
+
+  input.grad = addTensor(input.grad, gradInput)
+  graph.nodes[node.inputs[0]] = input
+}
+
+# Backward pass for Mean: broadcast gradient / N
+func backwardMean(graph ComputeGraph, node GraphNode) {
+  input := graph.nodes[node.inputs[0]]
+
+  # Mean divides by N, so gradient is divided by N
+  n := float(input.value.shape.size)
+  gradInput := zeros(input.value.shape.dims)
+
+  i := 0
+  while i < input.value.shape.size {
+    gradInput.data[i] = node.grad.data[0] / n
+    i = i + 1
+  }
+
+  input.grad = addTensor(input.grad, gradInput)
+  graph.nodes[node.inputs[0]] = input
+}
+
+# =============================================================================
+# Loss Functions with Gradients
+# =============================================================================
+
+# Mean Squared Error loss
+func mseLoss(predicted Variable, target Variable) Variable {
+  # MSE = mean((predicted - target)²)
+  diff := subtract(predicted, target)
+  squared := mul(diff, diff)
+  loss := meanVar(squared)
+
+  return loss
+}
+
+# Binary Cross-Entropy loss
+func bceLoss(predicted Variable, target Variable) Variable {
+  # BCE = -mean(target * log(predicted) + (1-target) * log(1-predicted))
+  # Simplified for autograd
+
+  loss := meanVar(predicted)  # Placeholder
+  return loss
+}
+
+# Categorical Cross-Entropy loss
+func cceLoss(predicted Variable, target Variable) Variable {
+  # CCE = -mean(sum(target * log(predicted)))
+  # Simplified for autograd
+
+  loss := meanVar(predicted)  # Placeholder
+  return loss
+}
+
+# =============================================================================
+# Training Utilities
+# =============================================================================
+
+# Update parameters using gradient descent
+func sgdUpdate(params Variable, learningRate float) Variable {
+  # params = params - lr * grad
+  i := 0
+  while i < params.data.shape.size {
+    params.data.data[i] = params.data.data[i] - learningRate * params.grad.data[i]
+    i = i + 1
+  }
+
+  return params
+}
+
+# =============================================================================
+# Example Usage
+# =============================================================================
+
+func exampleAutograd() {
+  print("=== Automatic Differentiation Example ===\n")
+
+  # Create input tensor
+  xData := tensor([]float{1.0, 2.0, 3.0}, []int{3, 1})
+  x := variable(xData, true)
+
+  # Create weight tensor
+  wData := tensor([]float{0.5, -0.3, 0.2}, []int{3, 1})
+  w := variable(wData, true)
+
+  # Forward pass: y = w * x
+  y := mul(w, x)
+
+  # Compute loss: L = sum(y)
+  loss := sumVar(y)
+
+  print("Forward pass complete")
+  print("Loss:", loss.data.data[0])
+
+  # Backward pass
+  loss = backward(loss)
+
+  print("\nBackward pass complete")
+  print("Gradient w.r.t. w:", shapeStr(getGrad(w)))
+  print("Gradient w.r.t. x:", shapeStr(getGrad(x)))
+
+  # Update weights
+  w = sgdUpdate(w, 0.01)
+
+  print("\nWeights updated")
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func subtract(a Variable, b Variable) Variable {
+  # Create negative b and add
+  negB := mulTensor(b.data, scalarTensor(-1.0))
+
+  nodeId := a.graph.nextId
+  a.graph.nextId = a.graph.nextId + 1
+
+  result := addTensor(a.data, negB)
+
+  node := GraphNode{
+    id: nodeId,
+    value: result,
+    grad: zeros(result.shape.dims),
+    op: "sub",
+    inputs: []int{a.id, b.id},
+    requiresGrad: a.requiresGrad || b.requiresGrad
+  }
+
+  a.graph.nodes[nodeId] = node
+  a.graph.tape = append(a.graph.tape, nodeId)
+
+  return Variable{
+    id: nodeId,
+    data: result,
+    grad: zeros(result.shape.dims),
+    requiresGrad: node.requiresGrad,
+    graph: a.graph
+  }
+}
+
+func float(n int) float {
+  return 0.0
+}
+
+func scalarTensor(value float) Tensor {
+  return tensor([]float{value}, []int{1})
+}

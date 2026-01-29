@@ -1,0 +1,540 @@
+# ScatterLLM: Distributed LLM Inference with Automatic RAM Management
+# Uses Scatter's native distributed features for model sharding
+
+import stdlib/ml/transformer_ops
+import stdlib/ml/tokenizer  # tokenizer imports gguf_loader
+import stdlib/ml/blas_bridge
+
+# =============================================================================
+# Global State (per node)
+# =============================================================================
+
+# Each node loads only its assigned layers
+# TODO: map[int]Type not yet supported - use parallel arrays
+var layerIndices []int
+var localLayers []LayerWeights
+var modelMetadata GGUFMetadata
+var nodeInfo NodeInfo
+var modelTokenizer Tokenizer  # Tokenizer loaded from GGUF
+
+# Embedding and output layers (loaded on first node)
+var embeddingTable []float    # Token embeddings [vocabSize * hiddenSize]
+var outputWeights []float     # Output projection weights [hiddenSize * vocabSize]
+var normWeights []float       # Final layer norm weights [hiddenSize]
+
+# Layer weights stored locally
+type LayerWeights struct {
+    wq []byte      # Query weights (quantized)
+    wk []byte      # Key weights
+    wv []byte      # Value weights
+    wo []byte      # Output weights
+    w1 []byte      # FFN gate weights
+    w2 []byte      # FFN down weights
+    w3 []byte      # FFN up weights
+    attnNorm []byte  # Attention norm weights
+    ffnNorm []byte   # FFN norm weights
+    layerIdx int     # Which layer this is
+}
+
+# Node information
+type NodeInfo struct {
+    nodeId string
+    nodeIndex int        # Node index (0, 1, 2, ...)
+    layerStart int
+    layerEnd int
+    availableRAM int64
+    gpuAvailable bool
+}
+
+# =============================================================================
+# Initialization (runs on each node)
+# =============================================================================
+
+# Initialize distributed model on THIS node
+# Each node loads only the layers that fit in its RAM
+func initScatterLM(modelPath string) {
+    print("=== ScatterLLM Initialization ===")
+    print("Node ID: " + getNodeId())
+    print("Model path: " + modelPath)
+    print("")
+
+    # Initialize BLAS for optimized matrix operations
+    print("Initializing BLAS...")
+    blasAvailable = initBLAS()
+    print(getBlasInfo())
+    print("")
+
+    # Load model metadata (same on all nodes)
+    modelMetadata = loadGGUFMetadata(modelPath)
+
+    print("Model loaded:")
+    print("  Architecture: " + modelMetadata.architecture)
+    print("  Layers: " + intToString(modelMetadata.numLayers))
+    print("  Hidden size: " + intToString(modelMetadata.hiddenSize))
+    print("")
+
+    # Load tokenizer from GGUF model
+    print("Loading tokenizer...")
+    modelTokenizer = loadTokenizerFromGGUF(modelPath)
+    print("")
+
+    # Determine which layers this node should load
+    # Simple strategy: divide layers evenly across nodes
+    nodeInfo = assignLayers(modelMetadata.numLayers)
+
+    print("This node handles layers: " + intToString(nodeInfo.layerStart) + "-" + intToString(nodeInfo.layerEnd))
+    print("")
+
+    # Load GGUF model
+    model := loadGGUF(modelPath)
+
+    # Load only THIS node's layers into memory
+    # Use parallel arrays instead of map
+    layerIndices = []int{}
+    localLayers = []LayerWeights{}
+
+    layerIdx := nodeInfo.layerStart
+    while layerIdx <= nodeInfo.layerEnd {
+        print("Loading layer " + intToString(layerIdx) + "...")
+
+        # Get tensor names for this layer
+        tensorNames := getTensorNamesForLayer(layerIdx)
+
+        # Load all tensors for this layer
+        weights := LayerWeights{
+            wq: loadTensor(model, tensorNames[0]).data,
+            wk: loadTensor(model, tensorNames[1]).data,
+            wv: loadTensor(model, tensorNames[2]).data,
+            wo: loadTensor(model, tensorNames[3]).data,
+            w1: loadTensor(model, tensorNames[4]).data,
+            w2: loadTensor(model, tensorNames[5]).data,
+            w3: loadTensor(model, tensorNames[6]).data,
+            attnNorm: loadTensor(model, tensorNames[7]).data,
+            ffnNorm: loadTensor(model, tensorNames[8]).data,
+            layerIdx: layerIdx
+        }
+
+        # Append to parallel arrays
+        layerIndices = append(layerIndices, layerIdx)
+        localLayers = append(localLayers, weights)
+
+        layerIdx = layerIdx + 1
+    }
+
+    print("")
+
+    # Load embedding and output layers (typically on first node)
+    # These are shared across all sequences
+    if nodeInfo.nodeIndex == 0 || getTotalNodes() == 1 {
+        print("Loading embedding table...")
+        embeddingTensor := loadTensor(model, "token_embd.weight")
+        embeddingTable = dequantizeQ4KM(embeddingTensor.data, metadata.vocabSize * metadata.hiddenSize)
+
+        print("Loading output projection...")
+        outputTensor := loadTensor(model, "output.weight")
+        outputWeights = dequantizeQ4KM(outputTensor.data, metadata.hiddenSize * metadata.vocabSize)
+
+        print("Loading final norm...")
+        normTensor := loadTensor(model, "output_norm.weight")
+        normWeights = dequantizeQ4KM(normTensor.data, metadata.hiddenSize)
+
+        print("Embeddings loaded!")
+        print("")
+    }
+
+    print("Model ready! Loaded " + intToString(len(localLayers)) + " layers on this node")
+    print("=================================")
+    print("")
+}
+
+# Determine layer assignment for this node
+@scopes:lan,distributed
+func assignLayers(numLayers int) NodeInfo {
+    # Get node information from Scatter runtime
+    nodeId := getNodeId()
+    totalNodes := getTotalNodes()
+    nodeIndex := getNodeIndex()  # 0, 1, 2, ...
+    availableRAM := getAvailableRAM()
+    gpuAvailable := hasGPU()
+
+    # Simple even distribution
+    layersPerNode := numLayers / totalNodes
+    layerStart := nodeIndex * layersPerNode
+    layerEnd := layerStart + layersPerNode - 1
+
+    # Last node takes remaining layers
+    if nodeIndex == totalNodes - 1 {
+        layerEnd = numLayers - 1
+    }
+
+    return NodeInfo{
+        nodeId: nodeId,
+        nodeIndex: nodeIndex,
+        layerStart: layerStart,
+        layerEnd: layerEnd,
+        availableRAM: availableRAM,
+        gpuAvailable: gpuAvailable
+    }
+}
+
+# =============================================================================
+# Distributed Forward Pass
+# =============================================================================
+
+# Helper: Find layer weights by index
+# Panics if not found
+func getLayerWeights(layerIdx int) LayerWeights {
+    i := 0
+    while i < len(layerIndices) {
+        if layerIndices[i] == layerIdx {
+            return localLayers[i]
+        }
+        i = i + 1
+    }
+
+    # Panic if not found
+    panic("Layer " + intToString(layerIdx) + " not loaded on this node!")
+
+    # Unreachable but needed for type checker
+    emptyWeights := LayerWeights{
+        wq: []byte{},
+        wk: []byte{},
+        wv: []byte{},
+        wo: []byte{},
+        w1: []byte{},
+        w2: []byte{},
+        w3: []byte{},
+        attnNorm: []byte{},
+        ffnNorm: []byte{},
+        layerIdx: -1
+    }
+    return emptyWeights
+}
+
+# Compute a single transformer layer
+# THIS IS THE MAGIC: Scatter automatically routes this to the node that has the layer!
+# Returns KVCache with updated cache and final hidden states
+@scopes:lan,distributed
+@gpu
+func computeLayer(layerIdx int, hidden []float, cache KVCache, seqPos int) KVCache {
+    # Check if we have this layer locally
+    weights := getLayerWeights(layerIdx)
+
+    print("[Node " + getNodeId() + "] Computing layer " + intToString(layerIdx))
+
+    hiddenSize := modelMetadata.hiddenSize
+    numHeads := modelMetadata.numHeads
+    headDim := hiddenSize / numHeads
+    ropeDim := modelMetadata.ropeDimension
+    ropeBase := modelMetadata.ropeFreqBase
+    normEps := modelMetadata.normEps
+
+    # =========================================================================
+    # Step 1: Dequantize weights (Q4_K_M → F32)
+    # =========================================================================
+
+    wqFloat := dequantizeQ4KM(weights.wq, hiddenSize * hiddenSize)
+    wkFloat := dequantizeQ4KM(weights.wk, hiddenSize * hiddenSize)
+    wvFloat := dequantizeQ4KM(weights.wv, hiddenSize * hiddenSize)
+    woFloat := dequantizeQ4KM(weights.wo, hiddenSize * hiddenSize)
+    w1Float := dequantizeQ4KM(weights.w1, hiddenSize * (hiddenSize * 4))
+    w2Float := dequantizeQ4KM(weights.w2, (hiddenSize * 4) * hiddenSize)
+    w3Float := dequantizeQ4KM(weights.w3, hiddenSize * (hiddenSize * 4))
+    attnNormFloat := dequantizeQ4KM(weights.attnNorm, hiddenSize)
+    ffnNormFloat := dequantizeQ4KM(weights.ffnNorm, hiddenSize)
+
+    # =========================================================================
+    # Step 2: Attention Block
+    # =========================================================================
+
+    # Layer norm before attention
+    hiddenNorm := rmsNorm(hidden, attnNormFloat, normEps)
+
+    # Multi-head attention with KV cache
+    attnWeights := AttentionWeights{
+        wq: wqFloat,
+        wk: wkFloat,
+        wv: wvFloat,
+        wo: woFloat
+    }
+
+    # computeAttention returns KVCache with output in cache.hidden
+    cacheResult := computeAttention(
+        hiddenNorm,
+        attnWeights,
+        cache,
+        numHeads,
+        headDim,
+        seqPos,
+        ropeDim,
+        ropeBase
+    )
+
+    # Extract attention output and update cache
+    attnOut := cacheResult.hidden
+    cache = cacheResult
+
+    # Residual connection
+    hidden = add(hidden, attnOut)
+
+    # =========================================================================
+    # Step 3: Feed-Forward Network (FFN) Block
+    # =========================================================================
+
+    # Layer norm before FFN
+    hiddenNorm = rmsNorm(hidden, ffnNormFloat, normEps)
+
+    # FFN with SwiGLU
+    ffnWeights := FFNWeights{
+        w1: w1Float,
+        w2: w2Float,
+        w3: w3Float
+    }
+
+    ffnOut := computeFFN(hiddenNorm, ffnWeights)
+
+    # Residual connection
+    hidden = add(hidden, ffnOut)
+
+    # Store final hidden in cache for return
+    cache.hidden = hidden
+    return cache
+}
+
+# Forward pass through ALL layers
+# Scatter automatically distributes each layer to the right node!
+# Updates kvCaches in place and returns final logits
+@scopes:lan,distributed
+@gpu
+func forwardPass(tokens []int, kvCaches []KVCache, seqPos int) []float {
+    print("=== Forward Pass ===")
+    print("Tokens: " + intArrayToString(tokens))
+    print("Sequence position: " + intToString(seqPos))
+
+    # Step 1: Embeddings (on first node)
+    hidden := embedTokens(tokens, modelMetadata.hiddenSize, modelMetadata.vocabSize)
+    print("Embedded tokens: " + intToString(len(hidden)) + " values")
+
+    # Step 2: Process through all layers (distributed!)
+    layerIdx := 0
+    while layerIdx < modelMetadata.numLayers {
+        # Get KV cache for this layer
+        cache := kvCaches[layerIdx]
+
+        # This AUTOMATICALLY goes to the right node!
+        # Scatter's runtime routes computeLayer() to the node that has this layer loaded
+        # computeLayer returns KVCache with updated cache and hidden states
+        cacheResult := computeLayer(layerIdx, hidden, cache, seqPos)
+
+        # Extract hidden states and update cache
+        hidden = cacheResult.hidden
+        kvCaches[layerIdx] = cacheResult
+
+        layerIdx = layerIdx + 1
+    }
+
+    # Step 3: Final layer norm and output projection
+    logits := computeOutput(hidden, modelMetadata.vocabSize)
+
+    print("Generated logits: " + intToString(len(logits)) + " values")
+    print("===================")
+
+    return logits
+}
+
+# Text generation with distributed model
+@scopes:lan,distributed
+@gpu
+func generate(prompt string, maxTokens int) string {
+    print("================================================")
+    print("        ScatterLLM - Distributed Generation")
+    print("================================================")
+    print("")
+    print("Prompt: " + prompt)
+    print("Max tokens: " + intToString(maxTokens))
+    print("")
+
+    # Tokenize (simplified - would use real tokenizer)
+    tokens := tokenize(prompt)
+    print("Input tokens: " + intToString(len(tokens)))
+
+    # Initialize KV caches for all layers
+    kvCaches := []KVCache{}
+    layerIdx := 0
+    while layerIdx < modelMetadata.numLayers {
+        kvCaches = append(kvCaches, initKVCache())
+        layerIdx = layerIdx + 1
+    }
+
+    # Generate tokens iteratively
+    generatedTokens := tokens
+    seqPos := 0  # Track sequence position for RoPE
+    i := 0
+    while i < maxTokens {
+        # Forward pass - AUTOMATICALLY DISTRIBUTED!
+        # Each layer runs on its assigned node
+        # Scatter handles all the routing!
+        # KV cache allows efficient incremental generation
+        # kvCaches is updated in place, logits returned
+        logits := forwardPass(generatedTokens, kvCaches, seqPos)
+
+        # Sample next token (greedy for now)
+        nextToken := sample(logits)
+        generatedTokens = append(generatedTokens, nextToken)
+
+        # Update sequence position
+        seqPos = seqPos + 1
+
+        # Check for EOS
+        if nextToken == EOS_TOKEN {
+            break
+        }
+
+        i = i + 1
+    }
+
+    # Detokenize
+    output := detokenize(generatedTokens)
+
+    print("")
+    print("Generated " + intToString(len(generatedTokens) - len(tokens)) + " tokens")
+    print("Output: " + output)
+    print("")
+
+    # Print BLAS performance statistics
+    getBlasStats()
+
+    print("================================================")
+
+    return output
+}
+
+# =============================================================================
+# Placeholder Functions (to be implemented)
+# =============================================================================
+
+const EOS_TOKEN = 2
+
+func embedTokens(tokens []int, hiddenSize int, vocabSize int) []float {
+    # Look up embeddings from embedding table
+    seqLen := len(tokens)
+    hidden := make([]float, seqLen * hiddenSize)
+
+    # For each token, copy its embedding vector
+    i := 0
+    while i < seqLen {
+        tokenId := tokens[i]
+
+        # Bounds check
+        if tokenId < 0 || tokenId >= vocabSize {
+            tokenId = 0  # Use padding token for invalid IDs
+        }
+
+        # Copy embedding vector for this token
+        # Embedding table is [vocabSize * hiddenSize]
+        embeddingOffset := tokenId * hiddenSize
+        j := 0
+        while j < hiddenSize {
+            hidden[i * hiddenSize + j] = embeddingTable[embeddingOffset + j]
+            j = j + 1
+        }
+
+        i = i + 1
+    }
+
+    return hidden
+}
+
+func computeOutput(hidden []float, vocabSize int) []float {
+    hiddenSize := len(hidden)
+
+    # Step 1: Apply final layer norm
+    hiddenNorm := rmsNorm(hidden, normWeights, modelMetadata.normEps)
+
+    # Step 2: Project to vocabulary using output weights
+    # Output weights: [hiddenSize * vocabSize]
+    # Matrix multiply: hidden[hiddenSize] @ weights[hiddenSize, vocabSize] = logits[vocabSize]
+    logits := matmul(hiddenNorm, outputWeights, hiddenSize, vocabSize)
+
+    return logits
+}
+
+func sample(logits []float) int {
+    # Simple greedy sampling (argmax)
+    maxIdx := 0
+    maxVal := logits[0]
+
+    i := 1
+    while i < len(logits) {
+        if logits[i] > maxVal {
+            maxVal = logits[i]
+            maxIdx = i
+        }
+        i = i + 1
+    }
+
+    return maxIdx
+}
+
+func tokenize(text string) []int {
+    # Use real tokenizer loaded from GGUF model
+    return encode(modelTokenizer, text)
+}
+
+func detokenize(tokens []int) string {
+    # Use real tokenizer to decode tokens back to text
+    return decode(modelTokenizer, tokens)
+}
+
+# =============================================================================
+# Scatter Runtime Helpers
+# =============================================================================
+
+func getNodeId() string {
+    # Get this node's unique ID from Scatter runtime
+    return "node0"  # Placeholder
+}
+
+func getTotalNodes() int {
+    # Get total number of nodes in the cluster
+    return 3  # Placeholder
+}
+
+func getNodeIndex() int {
+    # Get this node's index (0, 1, 2, ...)
+    return 0  # Placeholder
+}
+
+func getAvailableRAM() int64 {
+    # Get available RAM on this node
+    return 8 * 1024 * 1024 * 1024  # 8GB placeholder
+}
+
+func hasGPU() bool {
+    # Check if this node has a GPU
+    return false  # Placeholder
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+func intArrayToString(arr []int) string {
+    if len(arr) == 0 {
+        return "[]"
+    }
+
+    result := "[" + intToString(arr[0])
+    i := 1
+    while i < len(arr) {
+        result = result + ", " + intToString(arr[i])
+        i = i + 1
+    }
+    result = result + "]"
+
+    return result
+}
+
+# intToString is provided by stdlib/ml/tokenizer (imported above)
+
+# make() is provided by stdlib/ml/blas_bridge (imported through transformer_ops)

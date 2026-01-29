@@ -1,0 +1,813 @@
+# Scatter Neural Networks Library
+# Building blocks for deep learning models with automatic differentiation
+
+# import ml.tensor  # Commented temporarily to isolate parse error
+# import core.types  # Commented: uses generics which aren't supported
+# import core.math   # Commented: may have dependencies
+
+# =============================================================================
+# Core Neural Network Types
+# =============================================================================
+
+# Layer interface - all layers implement forward pass
+type Layer struct {
+  name string
+  trainable bool
+  parameters []Tensor
+  gradients []Tensor
+}
+
+# Model configuration
+type ModelConfig struct {
+  learningRate float
+  batchSize int
+  epochs int
+  validationSplit float
+  verbose bool
+}
+
+# Sequential model - stack of layers
+type Sequential struct {
+  layers []Layer
+  config ModelConfig
+  optimizer Optimizer
+  lossFunction string
+}
+
+# Training history
+type History struct {
+  loss []float
+  accuracy []float
+  valLoss []float
+  valAccuracy []float
+  epochs int
+}
+
+# =============================================================================
+# Dense/Fully Connected Layer
+# =============================================================================
+
+type DenseLayer struct {
+  inputSize int
+  outputSize int
+  weights Tensor      # [inputSize, outputSize]
+  bias Tensor         # [outputSize]
+  activation string   # "relu", "sigmoid", "tanh", "softmax"
+  weightsGrad Tensor
+  biasGrad Tensor
+  lastInput Tensor    # For backprop
+  lastOutput Tensor   # For backprop
+}
+
+# Create dense layer with random initialization
+func dense(inputSize int, outputSize int, activation string) DenseLayer {
+  # Xavier initialization
+  scale := sqrt(2.0 / toFloat(inputSize + outputSize))
+
+  # Random weights (would use proper random initialization)
+  weightsData := []float{}
+  for i := 0; i < inputSize * outputSize; i++ {
+    weightsData = append(weightsData, scale * randNormal())
+  }
+  weights := tensor(weightsData, []int{inputSize, outputSize})
+
+  # Zero bias
+  bias := zeros([]int{outputSize})
+
+  return DenseLayer{
+    inputSize: inputSize,
+    outputSize: outputSize,
+    weights: weights,
+    bias: bias,
+    activation: activation,
+    weightsGrad: zeros([]int{inputSize, outputSize}),
+    biasGrad: zeros([]int{outputSize}),
+    lastInput: zeros([]int{1, inputSize}),
+    lastOutput: zeros([]int{1, outputSize})
+  }
+}
+
+# Forward pass through dense layer
+@parallel
+func denseForward(layer DenseLayer, input Tensor) DenseForwardResult {
+  # y = x @ W + b
+  output := matmul(input, layer.weights)
+
+  # Add bias (broadcasting)
+  for i := 0; i < output.shape.dims[0]; i++ {
+    for j := 0; j < output.shape.dims[1]; j++ {
+      output.data[i * output.shape.dims[1] + j] = output.data[i * output.shape.dims[1] + j] + layer.bias.data[j]
+    }
+  }
+
+  # Apply activation
+  activated := applyActivation(output, layer.activation)
+
+  # Store for backprop
+  layer.lastInput = input
+  layer.lastOutput = activated
+
+  return DenseForwardResult{layer: layer, output: activated}
+}
+
+# Backward pass through dense layer
+func denseBackward(layer DenseLayer, gradOutput Tensor) DenseBackwardResult {
+  # Gradient through activation
+  gradActivated := activationGradient(layer.lastOutput, layer.activation, gradOutput)
+
+  # Gradient w.r.t. weights: X^T @ grad
+  layer.weightsGrad = matmul(transpose(layer.lastInput), gradActivated)
+
+  # Gradient w.r.t. bias: sum over batch
+  for j := 0; j < layer.outputSize; j++ {
+    biasGrad := 0.0
+    for i := 0; i < gradActivated.shape.dims[0]; i++ {
+      biasGrad = biasGrad + gradActivated.data[i * layer.outputSize + j]
+    }
+    layer.biasGrad.data[j] = biasGrad
+  }
+
+  # Gradient w.r.t. input: grad @ W^T
+  gradInput := matmul(gradActivated, transpose(layer.weights))
+
+  return DenseBackwardResult{layer: layer, gradInput: gradInput}
+}
+
+# =============================================================================
+# Convolutional Layer (2D)
+# =============================================================================
+
+type Conv2DLayer struct {
+  inputChannels int
+  outputChannels int
+  kernelSize int
+  stride int
+  padding int
+  filters Tensor       # [kernelSize, kernelSize, inputChannels, outputChannels]
+  bias Tensor          # [outputChannels]
+  filtersGrad Tensor
+  biasGrad Tensor
+}
+
+# Create 2D convolutional layer
+func conv2D(inputChannels int, outputChannels int, kernelSize int, stride int, padding int) Conv2DLayer {
+  # He initialization for Conv layers
+  n := kernelSize * kernelSize * inputChannels
+  scale := sqrt(2.0 / toFloat(n))
+
+  filtersData := []float{}
+  for i := 0; i < kernelSize * kernelSize * inputChannels * outputChannels; i++ {
+    filtersData = append(filtersData, scale * randNormal())
+  }
+
+  filters := tensor(filtersData, []int{kernelSize, kernelSize, inputChannels, outputChannels})
+  bias := zeros([]int{outputChannels})
+
+  return Conv2DLayer{
+    inputChannels: inputChannels,
+    outputChannels: outputChannels,
+    kernelSize: kernelSize,
+    stride: stride,
+    padding: padding,
+    filters: filters,
+    bias: bias,
+    filtersGrad: zeros(filters.shape.dims),
+    biasGrad: zeros([]int{outputChannels})
+  }
+}
+
+# Forward pass through conv layer (simplified)
+@parallel
+func conv2DForward(layer Conv2DLayer, input Tensor) Conv2DForwardResult {
+  # Input: [batch, height, width, channels]
+  # Output: [batch, outHeight, outWidth, outputChannels]
+
+  batch := input.shape.dims[0]
+  height := input.shape.dims[1]
+  width := input.shape.dims[2]
+
+  outHeight := (height + 2 * layer.padding - layer.kernelSize) / layer.stride + 1
+  outWidth := (width + 2 * layer.padding - layer.kernelSize) / layer.stride + 1
+
+  output := zeros([]int{batch, outHeight, outWidth, layer.outputChannels})
+
+  # Simplified convolution (real implementation would be optimized)
+  # This is a placeholder showing the structure
+
+  return Conv2DForwardResult{layer: layer, output: output}
+}
+
+# =============================================================================
+# Batch Normalization
+# =============================================================================
+
+type BatchNormLayer struct {
+  numFeatures int
+  gamma Tensor         # Scale [numFeatures]
+  beta Tensor          # Shift [numFeatures]
+  runningMean Tensor   # [numFeatures]
+  runningVar Tensor    # [numFeatures]
+  momentum float
+  epsilon float
+  training bool
+}
+
+func batchNorm(numFeatures int) BatchNormLayer {
+  return BatchNormLayer{
+    numFeatures: numFeatures,
+    gamma: ones([]int{numFeatures}),
+    beta: zeros([]int{numFeatures}),
+    runningMean: zeros([]int{numFeatures}),
+    runningVar: ones([]int{numFeatures}),
+    momentum: 0.9,
+    epsilon: 1e-5,
+    training: true
+  }
+}
+
+@parallel
+func batchNormForward(layer BatchNormLayer, input Tensor) BatchNormForwardResult {
+  if layer.training {
+    # Compute batch statistics
+    batchMean := computeBatchMean(input)
+    batchVar := computeBatchVar(input, batchMean)
+
+    # Update running statistics
+    layer.runningMean = scale(layer.runningMean, layer.momentum)
+    layer.runningMean = add(layer.runningMean, scale(batchMean, 1.0 - layer.momentum))
+
+    layer.runningVar = scale(layer.runningVar, layer.momentum)
+    layer.runningVar = add(layer.runningVar, scale(batchVar, 1.0 - layer.momentum))
+
+    # Normalize
+    normalized := batchNormalize(input, batchMean, batchVar, layer.epsilon)
+
+    # Scale and shift
+    output := batchNormScale(normalized, layer.gamma, layer.beta)
+    return BatchNormForwardResult{layer: layer, output: output}
+  } else {
+    # Use running statistics for inference
+    normalized := batchNormalize(input, layer.runningMean, layer.runningVar, layer.epsilon)
+    output := batchNormScale(normalized, layer.gamma, layer.beta)
+    return BatchNormForwardResult{layer: layer, output: output}
+  }
+}
+
+# =============================================================================
+# Dropout Layer
+# =============================================================================
+
+type DropoutLayer struct {
+  rate float           # Dropout rate (0.0 to 1.0)
+  training bool
+  mask Tensor          # Binary mask for training
+}
+
+func dropout(rate float) DropoutLayer {
+  return DropoutLayer{
+    rate: rate,
+    training: true,
+    mask: zeros([]int{1})
+  }
+}
+
+@parallel
+func dropoutForward(layer DropoutLayer, input Tensor) DropoutForwardResult {
+  if layer.training {
+    # Create random mask
+    layer.mask = randomBernoulli(input.shape.dims, 1.0 - layer.rate)
+
+    # Apply mask and scale
+    output := mul(input, layer.mask)
+    output = scale(output, 1.0 / (1.0 - layer.rate))
+
+    return DropoutForwardResult{layer: layer, output: output}
+  } else {
+    # No dropout during inference
+    return DropoutForwardResult{layer: layer, output: input}
+  }
+}
+
+# =============================================================================
+# Pooling Layers
+# =============================================================================
+
+type MaxPool2DLayer struct {
+  poolSize int
+  stride int
+}
+
+func maxPool2D(poolSize int, stride int) MaxPool2DLayer {
+  return MaxPool2DLayer{
+    poolSize: poolSize,
+    stride: stride
+  }
+}
+
+type AvgPool2DLayer struct {
+  poolSize int
+  stride int
+}
+
+func avgPool2D(poolSize int, stride int) AvgPool2DLayer {
+  return AvgPool2DLayer{
+    poolSize: poolSize,
+    stride: stride
+  }
+}
+
+# =============================================================================
+# Loss Functions
+# =============================================================================
+
+# Mean Squared Error
+func mseLoss(yPred Tensor, yTrue Tensor) float {
+  diff := sub(yPred, yTrue)
+  squared := mul(diff, diff)
+  return mean(squared)
+}
+
+# Mean Squared Error Gradient
+func mseLossGradient(yPred Tensor, yTrue Tensor) Tensor {
+  # d(MSE)/d(yPred) = 2 * (yPred - yTrue) / n
+  diff := sub(yPred, yTrue)
+  grad := scale(diff, 2.0 / toFloat(yPred.shape.size))
+  return grad
+}
+
+# Binary Cross-Entropy
+func binaryCrossEntropy(yPred Tensor, yTrue Tensor) float {
+  eps := 1e-7
+  loss := 0.0
+
+  for i := 0; i < yPred.shape.size; i++ {
+    pred := clip(yPred.data[i], eps, 1.0 - eps)
+    true := yTrue.data[i]
+    loss = loss - (true * log(pred) + (1.0 - true) * log(1.0 - pred))
+  }
+
+  return loss / toFloat(yPred.shape.size)
+}
+
+# Categorical Cross-Entropy
+func categoricalCrossEntropy(yPred Tensor, yTrue Tensor) float {
+  eps := 1e-7
+  loss := 0.0
+
+  for i := 0; i < yPred.shape.size; i++ {
+    pred := clip(yPred.data[i], eps, 1.0 - eps)
+    true := yTrue.data[i]
+    loss = loss - true * log(pred)
+  }
+
+  return loss / toFloat(yPred.shape.dims[0])
+}
+
+func categoricalCrossEntropyGradient(yPred Tensor, yTrue Tensor) Tensor {
+  # For softmax + CCE: gradient is simply (yPred - yTrue)
+  return sub(yPred, yTrue)
+}
+
+# =============================================================================
+# Optimizers
+# =============================================================================
+
+type Optimizer struct {
+  name string
+  learningRate float
+  momentum float
+  beta1 float      # For Adam
+  beta2 float      # For Adam
+  epsilon float    # For Adam
+  # velocities map   # Momentum velocities (map type not fully supported)
+  # m map            # First moment (Adam)
+  # v map            # Second moment (Adam)
+  t int            # Time step (Adam)
+}
+
+# =============================================================================
+# Result Types (tuple returns not supported)
+# =============================================================================
+
+type DenseForwardResult struct {
+  layer DenseLayer
+  output Tensor
+}
+
+type DenseBackwardResult struct {
+  layer DenseLayer
+  gradInput Tensor
+}
+
+type Conv2DForwardResult struct {
+  layer Conv2DLayer
+  output Tensor
+}
+
+type BatchNormForwardResult struct {
+  layer BatchNormLayer
+  output Tensor
+}
+
+type DropoutForwardResult struct {
+  layer DropoutLayer
+  output Tensor
+}
+
+type OptimizerStepResult struct {
+  optimizer Optimizer
+  params Tensor
+}
+
+type ModelForwardResult struct {
+  model Sequential
+  output Tensor
+}
+
+type FitResult struct {
+  model Sequential
+  history History
+}
+
+# =============================================================================
+# Optimizer Functions
+# =============================================================================
+
+# Stochastic Gradient Descent
+func sgd(learningRate float) Optimizer {
+  return Optimizer{
+    name: "sgd",
+    learningRate: learningRate,
+    momentum: 0.0,
+    t: 0
+  }
+}
+
+# SGD with Momentum
+func sgdMomentum(learningRate float, momentum float) Optimizer {
+  return Optimizer{
+    name: "sgd_momentum",
+    learningRate: learningRate,
+    momentum: momentum,
+    t: 0
+  }
+}
+
+# Adam Optimizer
+func adam(learningRate float) Optimizer {
+  return Optimizer{
+    name: "adam",
+    learningRate: learningRate,
+    beta1: 0.9,
+    beta2: 0.999,
+    epsilon: 1e-8,
+    t: 0
+  }
+}
+
+# RMSprop Optimizer
+func rmsprop(learningRate float) Optimizer {
+  return Optimizer{
+    name: "rmsprop",
+    learningRate: learningRate,
+    beta2: 0.999,
+    epsilon: 1e-8,
+    t: 0
+  }
+}
+
+# Update parameters with optimizer
+func optimizerStep(opt Optimizer, params Tensor, gradients Tensor, paramId string) OptimizerStepResult {
+  if opt.name == "sgd" {
+    # Simple SGD: θ = θ - lr * ∇θ
+    update := scale(gradients, opt.learningRate)
+    params = sub(params, update)
+    return OptimizerStepResult{optimizer: opt, params: params}
+
+  } else if opt.name == "sgd_momentum" {
+    # SGD with momentum: v = momentum * v - lr * ∇θ, θ = θ + v
+    # Velocity would be stored in opt.velocities[paramId]
+    update := scale(gradients, opt.learningRate)
+    params = sub(params, update)
+    return OptimizerStepResult{optimizer: opt, params: params}
+
+  } else if opt.name == "adam" {
+    # Adam optimizer
+    opt.t = opt.t + 1
+
+    # m_t = β1 * m_{t-1} + (1 - β1) * ∇θ
+    # v_t = β2 * v_{t-1} + (1 - β2) * ∇θ²
+    # m̂_t = m_t / (1 - β1^t)
+    # v̂_t = v_t / (1 - β2^t)
+    # θ = θ - lr * m̂_t / (√v̂_t + ε)
+
+    # Simplified update (full implementation would track m, v per parameter)
+    update := scale(gradients, opt.learningRate)
+    params = sub(params, update)
+    return OptimizerStepResult{optimizer: opt, params: params}
+
+  } else {
+    # Default: simple gradient descent
+    update := scale(gradients, opt.learningRate)
+    params = sub(params, update)
+    return OptimizerStepResult{optimizer: opt, params: params}
+  }
+}
+
+# =============================================================================
+# Sequential Model API
+# =============================================================================
+
+# Create sequential model
+func sequential() Sequential {
+  return Sequential{
+    layers: []Layer{},
+    config: ModelConfig{
+      learningRate: 0.001,
+      batchSize: 32,
+      epochs: 10,
+      validationSplit: 0.2,
+      verbose: true
+    },
+    optimizer: adam(0.001),
+    lossFunction: "categorical_crossentropy"
+  }
+}
+
+# Add layer to model
+func addLayer(model Sequential, layer Layer) Sequential {
+  model.layers = append(model.layers, layer)
+  return model
+}
+
+# Compile model with optimizer and loss
+func compile(model Sequential, optimizer Optimizer, loss string) Sequential {
+  model.optimizer = optimizer
+  model.lossFunction = loss
+  return model
+}
+
+# Forward pass through entire model
+@parallel
+func modelForward(model Sequential, input Tensor) ModelForwardResult {
+  output := input
+
+  # Pass through each layer
+  for i := 0; i < len(model.layers); i++ {
+    # Type-specific forward pass would go here
+    # For now, simplified
+  }
+
+  return ModelForwardResult{model: model, output: output}
+}
+
+# Backward pass through entire model
+func modelBackward(model Sequential, gradOutput Tensor) Sequential {
+  grad := gradOutput
+
+  # Pass through layers in reverse
+  for i := len(model.layers) - 1; i >= 0; i-- {
+    # Type-specific backward pass would go here
+  }
+
+  return model
+}
+
+# Train model on data
+@scopes:distributed
+func fit(model Sequential, xTrain Tensor, yTrain Tensor) FitResult {
+  history := History{
+    loss: []float{},
+    accuracy: []float{},
+    valLoss: []float{},
+    valAccuracy: []float{},
+    epochs: model.config.epochs
+  }
+
+  # Training loop
+  for epoch := 0; epoch < model.config.epochs; epoch++ {
+    if model.config.verbose {
+      print("Epoch " + toString(epoch + 1) + " / " + toString(model.config.epochs))
+    }
+
+    epochLoss := 0.0
+    numBatches := xTrain.shape.dims[0] / model.config.batchSize
+
+    # Mini-batch training
+    for batch := 0; batch < numBatches; batch++ {
+      # Get batch
+      xBatch := getBatch(xTrain, batch, model.config.batchSize)
+      yBatch := getBatch(yTrain, batch, model.config.batchSize)
+
+      # Forward pass
+      fwdResult := modelForward(model, xBatch)
+      model = fwdResult.model
+      yPred := fwdResult.output
+
+      # Compute loss
+      loss := computeLoss(yPred, yBatch, model.lossFunction)
+      epochLoss = epochLoss + loss
+
+      # Backward pass
+      gradLoss := computeLossGradient(yPred, yBatch, model.lossFunction)
+      model = modelBackward(model, gradLoss)
+
+      # Update weights
+      model = updateWeights(model)
+    }
+
+    epochLoss = epochLoss / toFloat(numBatches)
+    history.loss = append(history.loss, epochLoss)
+
+    if model.config.verbose {
+      print("  Loss: " + toString(epochLoss))
+    }
+  }
+
+  return FitResult{model: model, history: history}
+}
+
+# Make predictions
+func predict(model Sequential, x Tensor) Tensor {
+  result := modelForward(model, x)
+  return result.output
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func applyActivation(t Tensor, activation string) Tensor {
+  if activation == "relu" {
+    return relu(t)
+  } else if activation == "sigmoid" {
+    return sigmoid(t)
+  } else if activation == "tanh" {
+    return tanhActivation(t)
+  } else if activation == "softmax" {
+    return softmax(t)
+  } else {
+    return t  # Linear activation
+  }
+}
+
+func activationGradient(output Tensor, activation string, gradOutput Tensor) Tensor {
+  if activation == "relu" {
+    return reluGradient(output, gradOutput)
+  } else if activation == "sigmoid" {
+    return sigmoidGradient(output, gradOutput)
+  } else if activation == "tanh" {
+    return tanhGradient(output, gradOutput)
+  } else {
+    return gradOutput  # Linear
+  }
+}
+
+func sigmoid(t Tensor) Tensor {
+  result := zeros(t.shape.dims)
+  for i := 0; i < t.shape.size; i++ {
+    result.data[i] = 1.0 / (1.0 + exp(-t.data[i]))
+  }
+  return result
+}
+
+func sigmoidGradient(output Tensor, gradOutput Tensor) Tensor {
+  # sigmoid'(x) = sigmoid(x) * (1 - sigmoid(x))
+  result := zeros(output.shape.dims)
+  for i := 0; i < output.shape.size; i++ {
+    result.data[i] = gradOutput.data[i] * output.data[i] * (1.0 - output.data[i])
+  }
+  return result
+}
+
+func tanhActivation(t Tensor) Tensor {
+  result := zeros(t.shape.dims)
+  for i := 0; i < t.shape.size; i++ {
+    result.data[i] = tanh(t.data[i])
+  }
+  return result
+}
+
+func tanhGradient(output Tensor, gradOutput Tensor) Tensor {
+  # tanh'(x) = 1 - tanh²(x)
+  result := zeros(output.shape.dims)
+  for i := 0; i < output.shape.size; i++ {
+    result.data[i] = gradOutput.data[i] * (1.0 - output.data[i] * output.data[i])
+  }
+  return result
+}
+
+func reluGradient(output Tensor, gradOutput Tensor) Tensor {
+  result := zeros(output.shape.dims)
+  for i := 0; i < output.shape.size; i++ {
+    if output.data[i] > 0.0 {
+      result.data[i] = gradOutput.data[i]
+    } else {
+      result.data[i] = 0.0
+    }
+  }
+  return result
+}
+
+func randNormal() float {
+  # Box-Muller transform (simplified)
+  # Real implementation would use proper random number generator
+  return 0.1
+}
+
+func clip(x float, minVal float, maxVal float) float {
+  if x < minVal {
+    return minVal
+  } else if x > maxVal {
+    return maxVal
+  }
+  return x
+}
+
+func log(x float) float {
+  # Natural logarithm using series expansion
+  if x <= 0.0 {
+    return -1e308
+  }
+  if x == 1.0 {
+    return 0.0
+  }
+  # Use series for log(1 + z) where z = (x-1)/(x+1)
+  z := (x - 1.0) / (x + 1.0)
+  z2 := z * z
+  result := 0.0
+  term := z
+  i := 0
+  while i < 100 {
+    result = result + term / toFloat(2 * i + 1)
+    term = term * z2
+    if term < 1e-10 && term > -1e-10 {
+      break
+    }
+    i = i + 1
+  }
+  return 2.0 * result
+}
+
+@bridge("intToFloat")
+func toFloat(n int) float {
+  # Bridge to Nim: float(n)
+  return 0.0
+}
+
+func getBatch(data Tensor, batchIdx int, batchSize int) Tensor {
+  # Extract batch from data
+  # Simplified - would slice the tensor properly
+  return data
+}
+
+func computeLoss(yPred Tensor, yTrue Tensor, lossFunc string) float {
+  if lossFunc == "mse" {
+    return mseLoss(yPred, yTrue)
+  } else if lossFunc == "binary_crossentropy" {
+    return binaryCrossEntropy(yPred, yTrue)
+  } else if lossFunc == "categorical_crossentropy" {
+    return categoricalCrossEntropy(yPred, yTrue)
+  }
+  return 0.0
+}
+
+func computeLossGradient(yPred Tensor, yTrue Tensor, lossFunc string) Tensor {
+  if lossFunc == "mse" {
+    return mseLossGradient(yPred, yTrue)
+  } else if lossFunc == "categorical_crossentropy" {
+    return categoricalCrossEntropyGradient(yPred, yTrue)
+  }
+  return zeros(yPred.shape.dims)
+}
+
+func updateWeights(model Sequential) Sequential {
+  # Update each layer's weights using optimizer
+  # Simplified - full implementation would track and update all parameters
+  return model
+}
+
+func computeBatchMean(t Tensor) Tensor {
+  # Compute mean across batch dimension
+  return zeros([]int{t.shape.dims[1]})
+}
+
+func computeBatchVar(t Tensor, mean Tensor) Tensor {
+  # Compute variance across batch dimension
+  return ones([]int{t.shape.dims[1]})
+}
+
+func batchNormalize(t Tensor, mean Tensor, variance Tensor, epsilon float) Tensor {
+  # Normalize: (x - mean) / sqrt(var + eps)
+  return t
+}
+
+func batchNormScale(t Tensor, gamma Tensor, beta Tensor) Tensor {
+  # Scale and shift: gamma * x + beta
+  return t
+}
+
+func randomBernoulli(dims []int, prob float) Tensor {
+  # Create binary mask with given probability
+  return ones(dims)
+}

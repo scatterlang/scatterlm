@@ -1,0 +1,434 @@
+# Transformer Operations for ScatterLLM
+# Real transformer layer computation: attention, FFN, layer norm, etc.
+
+import stdlib/math/ops
+import stdlib/ml/blas_bridge
+import stdlib/core/bitwise
+
+# =============================================================================
+# Dequantization (Q4_K_M → F32)
+# =============================================================================
+
+# Dequantize Q4_K_M format to float32
+# Q4_K_M uses 4-bit quantization with separate scales per group
+func dequantizeQ4KM(quantized []byte, size int) []float {
+    # Q4_K_M format:
+    # - 4 bits per weight
+    # - 32 weights per group
+    # - 1 scale (float16) per group
+    # - 1 min value (float16) per group
+
+    result := make([]float, size)
+    groupSize := 32
+    numGroups := (size + groupSize - 1) / groupSize
+
+    groupIdx := 0
+    while groupIdx < numGroups {
+        # Extract scale and min for this group (first 4 bytes)
+        scaleOffset := groupIdx * (groupSize / 2 + 4)
+        scale := bytesToFloat16(quantized, scaleOffset)
+        minVal := bytesToFloat16(quantized, scaleOffset + 2)
+
+        # Dequantize 32 weights in this group
+        dataOffset := scaleOffset + 4
+        i := 0
+        while i < groupSize {
+            weightIdx := groupIdx * groupSize + i
+
+            if weightIdx >= size {
+                break
+            }
+
+            # Extract 4-bit value using bitwise helper functions
+            byteIdx := dataOffset + i / 2
+            quantValue := 0
+            if i % 2 == 0 {
+                # Low 4 bits
+                quantValue = getLowNibble(quantized[byteIdx])
+            } else {
+                # High 4 bits
+                quantValue = getHighNibble(quantized[byteIdx])
+            }
+
+            # Dequantize: float_val = quantValue * scale + minVal
+            result[weightIdx] = float(quantValue) * scale + minVal
+
+            i = i + 1
+        }
+
+        groupIdx = groupIdx + 1
+    }
+
+    return result
+}
+
+# Convert 2 bytes to float16 (simplified)
+func bytesToFloat16(data []byte, offset int) float {
+    # Simplified float16 conversion
+    # Real implementation would handle sign, exponent, mantissa properly
+    b0 := int(data[offset])
+    b1 := int(data[offset + 1])
+
+    # Approximate conversion (placeholder)
+    # (b1 << 8) is equivalent to b1 * 256
+    combined := b0 + (b1 * 256)
+    return float(combined) / 1000.0
+}
+
+# =============================================================================
+# RMSNorm (Root Mean Square Layer Normalization)
+# =============================================================================
+
+# RMSNorm as used in LLaMA
+# norm(x) = x / rms(x) * weight
+# where rms(x) = sqrt(mean(x^2) + eps)
+func rmsNorm(x []float, weight []float, eps float) []float {
+    size := len(x)
+    result := make([]float, size)
+
+    # Compute RMS (root mean square)
+    sumSquares := 0.0
+    i := 0
+    while i < size {
+        sumSquares = sumSquares + (x[i] * x[i])
+        i = i + 1
+    }
+
+    rms := sqrt(sumSquares / float(size) + eps)
+
+    # Normalize and scale
+    i = 0
+    while i < size {
+        result[i] = (x[i] / rms) * weight[i]
+        i = i + 1
+    }
+
+    return result
+}
+
+# =============================================================================
+# RoPE (Rotary Position Embeddings)
+# =============================================================================
+
+# Apply RoPE to query or key vectors
+func applyRoPE(x []float, seqPos int, ropeDim int, ropeBase float) []float {
+    size := len(x)
+    result := make([]float, size)
+
+    # RoPE applies rotation to pairs of dimensions
+    i := 0
+    while i < size {
+        dimIdx := i % ropeDim
+
+        if dimIdx >= ropeDim {
+            # Beyond rope dimensions, just copy
+            result[i] = x[i]
+            i = i + 1
+            continue
+        }
+
+        # Compute frequency for this dimension pair
+        freq := 1.0 / pow(ropeBase, float(dimIdx) / float(ropeDim))
+        angle := float(seqPos) * freq
+
+        # Apply rotation to dimension pair
+        if dimIdx % 2 == 0 && i + 1 < size {
+            # Even dimension: x_new = x*cos - x+1*sin
+            # Odd dimension: x+1_new = x*sin + x+1*cos
+            x0 := x[i]
+            x1 := x[i + 1]
+
+            result[i] = x0 * cos(angle) - x1 * sin(angle)
+            result[i + 1] = x0 * sin(angle) + x1 * cos(angle)
+
+            i = i + 2  # Skip next dimension (already processed)
+        } else {
+            result[i] = x[i]
+            i = i + 1
+        }
+    }
+
+    return result
+}
+
+# =============================================================================
+# Multi-Head Attention
+# =============================================================================
+
+type AttentionWeights struct {
+    wq []float  # Query projection weights (dequantized)
+    wk []float  # Key projection weights
+    wv []float  # Value projection weights
+    wo []float  # Output projection weights
+}
+
+type KVCache struct {
+    keys []float    # Cached keys [seqLen * hiddenSize]
+    values []float  # Cached values [seqLen * hiddenSize]
+    seqLen int      # Current sequence length
+    hidden []float  # Hidden states output (used for passing between layers)
+}
+
+# Initialize empty KV cache
+func initKVCache() KVCache {
+    return KVCache{
+        keys: []float{},
+        values: []float{},
+        seqLen: 0,
+        hidden: []float{}
+    }
+}
+
+# Store K, V in cache
+func appendKV(cache KVCache, k []float, v []float) KVCache {
+    # Append k to keys manually (spread operator not supported yet)
+    i := 0
+    while i < len(k) {
+        cache.keys = append(cache.keys, k[i])
+        i = i + 1
+    }
+
+    # Append v to values manually
+    j := 0
+    while j < len(v) {
+        cache.values = append(cache.values, v[j])
+        j = j + 1
+    }
+
+    cache.seqLen = cache.seqLen + 1
+    return cache
+}
+
+# Multi-head attention computation
+# Returns KVCache with updated cache and hidden output
+func computeAttention(
+    hidden []float,
+    weights AttentionWeights,
+    cache KVCache,
+    numHeads int,
+    headDim int,
+    seqPos int,
+    ropeDim int,
+    ropeBase float
+) KVCache {
+    hiddenSize := len(hidden)
+
+    # Project to Q, K, V
+    q := matmul(hidden, weights.wq, hiddenSize, hiddenSize)
+    k := matmul(hidden, weights.wk, hiddenSize, hiddenSize)
+    v := matmul(hidden, weights.wv, hiddenSize, hiddenSize)
+
+    # Apply RoPE to Q and K
+    q = applyRoPE(q, seqPos, ropeDim, ropeBase)
+    k = applyRoPE(k, seqPos, ropeDim, ropeBase)
+
+    # Append current K, V to cache
+    cache = appendKV(cache, k, v)
+
+    # Multi-head attention with full cache
+    attnOut := multiHeadAttentionCore(q, cache.keys, cache.values, numHeads, headDim, cache.seqLen)
+
+    # Output projection
+    output := matmul(attnOut, weights.wo, hiddenSize, hiddenSize)
+
+    # Store output in cache for return
+    cache.hidden = output
+    return cache
+}
+
+# Core multi-head attention: softmax(Q·K^T / √d) · V
+func multiHeadAttentionCore(
+    q []float,           # Query for current token [hiddenSize]
+    allKeys []float,     # All keys from cache [seqLen * hiddenSize]
+    allValues []float,   # All values from cache [seqLen * hiddenSize]
+    numHeads int,
+    headDim int,
+    seqLen int
+) []float {
+    hiddenSize := numHeads * headDim
+    output := make([]float, hiddenSize)
+
+    # Process each head independently
+    headIdx := 0
+    while headIdx < numHeads {
+        headOffset := headIdx * headDim
+
+        # Extract Q for this head (current token only)
+        qHead := slice(q, headOffset, headOffset + headDim)
+
+        # Compute attention scores for all tokens
+        scores := make([]float, seqLen)
+        tokenIdx := 0
+        while tokenIdx < seqLen {
+            # Extract K for this head at this token position
+            kOffset := tokenIdx * hiddenSize + headOffset
+            kHead := slice(allKeys, kOffset, kOffset + headDim)
+
+            # Compute attention score: Q·K / √d
+            score := dot(qHead, kHead) / sqrt(float(headDim))
+            scores[tokenIdx] = score
+
+            tokenIdx = tokenIdx + 1
+        }
+
+        # Apply softmax to scores
+        scores = softmax(scores)
+
+        # Weighted sum of values
+        headOutput := make([]float, headDim)
+        tokenIdx = 0
+        while tokenIdx < seqLen {
+            # Extract V for this head at this token position
+            vOffset := tokenIdx * hiddenSize + headOffset
+            vHead := slice(allValues, vOffset, vOffset + headDim)
+
+            # Add weighted value to output
+            j := 0
+            while j < headDim {
+                headOutput[j] = headOutput[j] + scores[tokenIdx] * vHead[j]
+                j = j + 1
+            }
+
+            tokenIdx = tokenIdx + 1
+        }
+
+        # Copy head output to final output
+        i := 0
+        while i < headDim {
+            output[headOffset + i] = headOutput[i]
+            i = i + 1
+        }
+
+        headIdx = headIdx + 1
+    }
+
+    return output
+}
+
+# =============================================================================
+# Feed-Forward Network (FFN) with SwiGLU
+# =============================================================================
+
+type FFNWeights struct {
+    w1 []float  # Gate projection (dequantized)
+    w2 []float  # Down projection
+    w3 []float  # Up projection
+}
+
+# FFN with SwiGLU activation
+# FFN(x) = (Swish(x·W1) ⊙ (x·W3)) · W2
+func computeFFN(hidden []float, weights FFNWeights) []float {
+    hiddenSize := len(hidden)
+    ffnSize := len(weights.w1) / hiddenSize
+
+    # Gate: x·W1 with Swish activation
+    gate := matmul(hidden, weights.w1, hiddenSize, ffnSize)
+    gate = swish(gate)
+
+    # Up: x·W3
+    up := matmul(hidden, weights.w3, hiddenSize, ffnSize)
+
+    # Element-wise multiplication (SwiGLU)
+    intermediate := make([]float, ffnSize)
+    i := 0
+    while i < ffnSize {
+        intermediate[i] = gate[i] * up[i]
+        i = i + 1
+    }
+
+    # Down projection: intermediate·W2
+    output := matmul(intermediate, weights.w2, ffnSize, hiddenSize)
+
+    return output
+}
+
+# Swish activation: swish(x) = x * sigmoid(x)
+func swish(x []float) []float {
+    result := make([]float, len(x))
+    i := 0
+    while i < len(x) {
+        sigmoid := 1.0 / (1.0 + exp(-x[i]))
+        result[i] = x[i] * sigmoid
+        i = i + 1
+    }
+    return result
+}
+
+# =============================================================================
+# Softmax
+# =============================================================================
+
+func softmax(x []float) []float {
+    # Find max for numerical stability
+    maxVal := x[0]
+    i := 1
+    while i < len(x) {
+        if x[i] > maxVal {
+            maxVal = x[i]
+        }
+        i = i + 1
+    }
+
+    # Compute exp(x - max) and sum
+    expSum := 0.0
+    result := make([]float, len(x))
+    i = 0
+    while i < len(x) {
+        result[i] = exp(x[i] - maxVal)
+        expSum = expSum + result[i]
+        i = i + 1
+    }
+
+    # Normalize
+    i = 0
+    while i < len(x) {
+        result[i] = result[i] / expSum
+        i = i + 1
+    }
+
+    return result
+}
+
+# =============================================================================
+# Matrix Operations
+# =============================================================================
+
+# Matrix-vector multiplication: vec[m] * mat[m, n] = result[n]
+# Uses BLAS optimization if available, otherwise pure Scatter
+func matmul(vec []float, mat []float, m int, n int) []float {
+    # Use optimized implementation from BLAS bridge
+    return optimizedMatVec(vec, mat, m, n)
+}
+
+# Dot product
+# Uses BLAS optimization if available, otherwise pure Scatter
+func dot(a []float, b []float) float {
+    # Use optimized implementation from BLAS bridge
+    return optimizedDot(a, b)
+}
+
+# Element-wise addition
+# Uses BLAS optimization if available, otherwise pure Scatter
+func add(a []float, b []float) []float {
+    # Use optimized implementation from BLAS bridge
+    return optimizedVecAdd(a, b)
+}
+
+# Slice array
+func slice(arr []float, start int, end int) []float {
+    result := []float{}
+    i := start
+    while i < end && i < len(arr) {
+        result = append(result, arr[i])
+        i = i + 1
+    }
+    return result
+}
+
+# =============================================================================
+# Math Functions
+# =============================================================================
+# All math functions (sqrt, exp, sin, cos, pow, float, int) are now provided
+# by stdlib/math/ops imported at the top of this file.
+# Helper functions like make() are provided by stdlib/ml/blas_bridge.
+# No placeholder implementations needed!

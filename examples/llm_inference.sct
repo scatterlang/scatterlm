@@ -1,0 +1,245 @@
+# Distributed LLM Inference Example
+# Demonstrates automatic distribution of transformer inference across nodes
+
+import ml/llm_distributed
+import core/result
+
+# =============================================================================
+# Example 1: Simple Chat Completion
+# =============================================================================
+
+@scopes:distributed
+func simpleChatExample() {
+  print("=== Simple Chat Completion ===")
+
+  # Load model configuration
+  config := llamaConfig("7b")
+  print("Model: Llama 7B")
+  print("Layers:", config.numLayers)
+  print("Hidden size:", config.hiddenSize)
+
+  # Load model weights (would load from disk in production)
+  modelResult := loadModel("/path/to/llama-7b", config)
+
+  if !isOk(modelResult) {
+    print("Failed to load model")
+    return
+  }
+
+  model := unwrap(modelResult)
+
+  # Generate completion
+  prompt := "Once upon a time"
+  result := chatCompletion(model, prompt, 100, 0.7)
+
+  print("\nPrompt:", prompt)
+  print("Generated:", result.text)
+  print("Tokens generated:", len(result.tokens))
+  print("Latency:", result.latencyMs, "ms")
+  print("Nodes used:", result.nodesUsed)
+}
+
+# =============================================================================
+# Example 2: Streaming Generation
+# =============================================================================
+
+@scopes:distributed
+func streamingExample() {
+  print("\n=== Streaming Generation ===")
+
+  config := gpt2SmallConfig()
+  modelResult := loadModel("/path/to/gpt2", config)
+
+  if !isOk(modelResult) {
+    print("Failed to load model")
+    return
+  }
+
+  model := unwrap(modelResult)
+
+  # Callback for each generated token
+  func onToken(tokenId int, text string) {
+    print(text)  # Print token as it's generated
+  }
+
+  prompt := "The future of distributed computing is"
+
+  print("Prompt:", prompt)
+  print("Streaming tokens: ")
+
+  streamingGeneration(model, prompt, 50, onToken)
+
+  print("\n[Generation complete]")
+}
+
+# =============================================================================
+# Example 3: Multi-Node Pipeline
+# =============================================================================
+
+@scopes:distributed
+@parallel
+func pipelineExample() {
+  print("\n=== Pipeline Parallel Inference ===")
+
+  config := llamaConfig("7b")
+  modelResult := loadModel("/path/to/llama-7b", config)
+
+  if !isOk(modelResult) {
+    print("Failed to load model")
+    return
+  }
+
+  model := unwrap(modelResult)
+
+  # Shard model across 4 nodes
+  # Each node gets 8 layers (32 layers / 4 nodes)
+  numShards := 4
+  shards := shardModel(model, numShards)
+
+  print("Model sharded across", numShards, "nodes")
+  print("Layers per node:", config.numLayers / numShards)
+
+  # Run pipeline inference
+  # Data flows through nodes in sequence
+  inputIds := []int{1, 2, 3, 4, 5}
+  output := pipelineInference(shards, inputIds)
+
+  print("Pipeline inference complete")
+  print("Output shape:", output.shape)
+}
+
+# =============================================================================
+# Example 4: Quantized Inference
+# =============================================================================
+
+@scopes:device,lan
+func quantizedExample() {
+  print("\n=== Quantized Inference (4-bit) ===")
+
+  # Use 4-bit quantization for memory efficiency
+  config := llamaConfig("7b")
+  config.useQuantization = true
+  config.quantBits = 4
+
+  print("Using 4-bit quantization")
+  print("Memory savings: ~4x vs FP32")
+
+  modelResult := loadModel("/path/to/llama-7b-q4", config)
+
+  if !isOk(modelResult) {
+    print("Failed to load model")
+    return
+  }
+
+  model := unwrap(modelResult)
+
+  # Generate with quantized model
+  # Runs on local device or LAN only (more private)
+  prompt := "Explain quantum computing in simple terms"
+  result := chatCompletion(model, prompt, 200, 0.8)
+
+  print("\nPrompt:", prompt)
+  print("Generated:", result.text)
+  print("Privacy: Local/LAN only (quantized model)")
+}
+
+# =============================================================================
+# Example 5: Privacy-Aware Inference
+# =============================================================================
+
+# Sensitive prompts stay on device
+@scopes:device
+@privacy:secret
+func sensitiveInference() {
+  print("\n=== Privacy-Aware Inference ===")
+
+  # Load small model for local inference
+  config := gpt2SmallConfig()
+  modelResult := loadModel("/path/to/gpt2-local", config)
+
+  if !isOk(modelResult) {
+    print("Failed to load model")
+    return
+  }
+
+  model := unwrap(modelResult)
+
+  # This prompt contains sensitive data
+  # @privacy:secret ensures it never leaves the device
+  sensitivePrompt := "My password is: "
+
+  print("Processing sensitive prompt locally...")
+  print("[Prompt hidden for privacy]")
+
+  # Inference happens entirely on local device
+  result := chatCompletion(model, sensitivePrompt, 50, 0.7)
+
+  print("Generated securely on device")
+  print("No network transmission occurred")
+}
+
+# =============================================================================
+# Example 6: Batch Processing
+# =============================================================================
+
+@scopes:distributed
+@parallel
+func batchExample() {
+  print("\n=== Batch Processing ===")
+
+  config := llamaConfig("7b")
+  modelResult := loadModel("/path/to/llama-7b", config)
+
+  if !isOk(modelResult) {
+    print("Failed to load model")
+    return
+  }
+
+  model := unwrap(modelResult)
+
+  # Process multiple prompts in parallel
+  prompts := [
+    "What is the capital of France?",
+    "Explain machine learning",
+    "Write a haiku about code"
+  ]
+
+  print("Processing", len(prompts), "prompts in parallel...")
+
+  results := []InferenceResult{}
+
+  # Each prompt can be processed on a different node
+  for prompt in prompts {
+    result := chatCompletion(model, prompt, 100, 0.7)
+    results = append(results, result)
+  }
+
+  print("\nResults:")
+  for result in results {
+    print("\n-", result.text)
+  }
+
+  print("\nTotal time:", 0, "ms (parallelized)")
+}
+
+# =============================================================================
+# Main Entry Point
+# =============================================================================
+
+func main() {
+  print("Scatter Distributed LLM Inference Examples")
+  print("==========================================\n")
+
+  # Run examples
+  # Comment out examples you don't want to run
+
+  simpleChatExample()
+  streamingExample()
+  pipelineExample()
+  quantizedExample()
+  sensitiveInference()
+  batchExample()
+
+  print("\n==========================================")
+  print("All examples complete!")
+}

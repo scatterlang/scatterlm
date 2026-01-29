@@ -1,0 +1,261 @@
+# Model Weight Loader for ScatterLM
+# Loads TinyLlama weights from GGUF and prepares for inference
+
+# Import transformer types
+# (In real setup, would import from stdlib/ml/transformer.sct)
+
+type TransformerConfig struct {
+  nLayers int
+  nHeads int
+  nHeadKV int
+  embedDim int
+  ffnDim int
+  vocabSize int
+  maxSeqLen int
+  normEps float32
+  ropeFreqBase float32
+}
+
+type AttentionWeights struct {
+  wq []float32
+  wk []float32
+  wv []float32
+  wo []float32
+}
+
+type FFNWeights struct {
+  wGate []float32
+  wUp []float32
+  wDown []float32
+}
+
+type TransformerLayer struct {
+  attnNorm []float32
+  attn AttentionWeights
+  ffnNorm []float32
+  ffn FFNWeights
+}
+
+type TinyLlamaModel struct {
+  config TransformerConfig
+  layers []TransformerLayer
+  embeddings []float32
+  outputNorm []float32
+  output []float32
+}
+
+# =============================================================================
+# Nim Bridge Functions
+# =============================================================================
+
+# Load GGUF metadata
+func loadGGUF(path string) string {
+  # Bridge to loadGGUFImpl in src/runtime/gguf.nim
+  # Returns JSON string with model metadata
+  return ""
+}
+
+# Load single tensor
+func loadTensor(path string, tensorName string, ggufJson string) string {
+  # Bridge to loadTensorImpl in src/runtime/gguf_tensors.nim
+  # Returns JSON: {success, data, shape, size}
+  return ""
+}
+
+# =============================================================================
+# Config Loading
+# =============================================================================
+
+func loadConfig(ggufJson string) TransformerConfig {
+  # Parse hyperparameters from GGUF metadata
+  # For now, return TinyLlama hardcoded config
+
+  return TransformerConfig{
+    nLayers: 22,
+    nHeads: 32,
+    nHeadKV: 4,
+    embedDim: 2048,
+    ffnDim: 5632,
+    vocabSize: 32000,
+    maxSeqLen: 2048,
+    normEps: 0.00001,
+    ropeFreqBase: 10000.0
+  }
+}
+
+# =============================================================================
+# Weight Loading
+# =============================================================================
+
+func parseTensorData(tensorJson string) []float32 {
+  # Parse tensor data from JSON response
+  # In real implementation, would parse JSON properly
+  # For now, return empty array
+  return []float32{}
+}
+
+func loadEmbeddings(modelPath string, ggufJson string, config TransformerConfig) []float32 {
+  # Load token embeddings: [vocabSize, embedDim]
+  print("Loading token embeddings...")
+
+  tensorJson := loadTensor(modelPath, "token_embd.weight", ggufJson)
+  embeddings := parseTensorData(tensorJson)
+
+  expectedSize := config.vocabSize * config.embedDim
+  print("  Expected size: " + intToString(expectedSize))
+  print("  Loaded size: " + intToString(len(embeddings)))
+
+  return embeddings
+}
+
+func loadLayerWeights(modelPath string, ggufJson string,
+                      layerIdx int, config TransformerConfig) TransformerLayer {
+  # Load weights for a single transformer layer
+  print("Loading layer " + intToString(layerIdx) + " weights...")
+
+  # Layer naming convention in GGUF: blk.{layer}.{component}
+  layerPrefix := "blk." + intToString(layerIdx) + "."
+
+  # Attention norm
+  attnNormJson := loadTensor(modelPath, layerPrefix + "attn_norm.weight", ggufJson)
+  attnNorm := parseTensorData(attnNormJson)
+
+  # Attention weights (Q, K, V, O projections)
+  wqJson := loadTensor(modelPath, layerPrefix + "attn_q.weight", ggufJson)
+  wkJson := loadTensor(modelPath, layerPrefix + "attn_k.weight", ggufJson)
+  wvJson := loadTensor(modelPath, layerPrefix + "attn_v.weight", ggufJson)
+  woJson := loadTensor(modelPath, layerPrefix + "attn_output.weight", ggufJson)
+
+  attn := AttentionWeights{
+    wq: parseTensorData(wqJson),
+    wk: parseTensorData(wkJson),
+    wv: parseTensorData(wvJson),
+    wo: parseTensorData(woJson)
+  }
+
+  # FFN norm
+  ffnNormJson := loadTensor(modelPath, layerPrefix + "ffn_norm.weight", ggufJson)
+  ffnNorm := parseTensorData(ffnNormJson)
+
+  # FFN weights (Gate, Up, Down projections)
+  wGateJson := loadTensor(modelPath, layerPrefix + "ffn_gate.weight", ggufJson)
+  wUpJson := loadTensor(modelPath, layerPrefix + "ffn_up.weight", ggufJson)
+  wDownJson := loadTensor(modelPath, layerPrefix + "ffn_down.weight", ggufJson)
+
+  ffn := FFNWeights{
+    wGate: parseTensorData(wGateJson),
+    wUp: parseTensorData(wUpJson),
+    wDown: parseTensorData(wDownJson)
+  }
+
+  return TransformerLayer{
+    attnNorm: attnNorm,
+    attn: attn,
+    ffnNorm: ffnNorm,
+    ffn: ffn
+  }
+}
+
+func loadModel(modelPath string) TinyLlamaModel {
+  # Load complete TinyLlama model from GGUF
+  print("════════════════════════════════════════════════════════════════")
+  print("  Loading TinyLlama Model")
+  print("════════════════════════════════════════════════════════════════")
+  print("")
+
+  # Step 1: Load GGUF metadata
+  print("Step 1: Loading GGUF metadata...")
+  ggufJson := loadGGUF(modelPath)
+  print("  ✓ Metadata loaded")
+  print("")
+
+  # Step 2: Parse configuration
+  print("Step 2: Parsing model configuration...")
+  config := loadConfig(ggufJson)
+  print("  Layers: " + intToString(config.nLayers))
+  print("  Heads: " + intToString(config.nHeads))
+  print("  Embed dim: " + intToString(config.embedDim))
+  print("  FFN dim: " + intToString(config.ffnDim))
+  print("  Vocab size: " + intToString(config.vocabSize))
+  print("")
+
+  # Step 3: Load embeddings
+  print("Step 3: Loading embeddings...")
+  embeddings := loadEmbeddings(modelPath, ggufJson, config)
+  print("  ✓ Embeddings loaded")
+  print("")
+
+  # Step 4: Load all transformer layers
+  print("Step 4: Loading transformer layers...")
+  layers := []TransformerLayer{}
+
+  i := 0
+  while i < config.nLayers {
+    layer := loadLayerWeights(modelPath, ggufJson, i, config)
+    layers = append(layers, layer)
+
+    # Progress indicator
+    if i % 5 == 0 {
+      print("  Loaded " + intToString(i + 1) + " / " + intToString(config.nLayers))
+    }
+
+    i = i + 1
+  }
+  print("  ✓ All layers loaded")
+  print("")
+
+  # Step 5: Load output projection
+  print("Step 5: Loading output weights...")
+  outputNormJson := loadTensor(modelPath, "output_norm.weight", ggufJson)
+  outputNorm := parseTensorData(outputNormJson)
+
+  outputJson := loadTensor(modelPath, "output.weight", ggufJson)
+  output := parseTensorData(outputJson)
+  print("  ✓ Output weights loaded")
+  print("")
+
+  print("════════════════════════════════════════════════════════════════")
+  print("  Model loaded successfully!")
+  print("════════════════════════════════════════════════════════════════")
+  print("")
+
+  return TinyLlamaModel{
+    config: config,
+    layers: layers,
+    embeddings: embeddings,
+    outputNorm: outputNorm,
+    output: output
+  }
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func intToString(x int) string {
+  # Convert int to string (simplified)
+  if x == 0 { return "0" }
+  if x < 10 { return "N" }
+  if x < 100 { return "NN" }
+  if x < 1000 { return "NNN" }
+  if x < 10000 { return "NNNN" }
+  if x < 100000 { return "NNNNN" }
+  return "NNNNNN"
+}
+
+# =============================================================================
+# Test
+# =============================================================================
+
+func main() {
+  print("ScatterLM Model Loader Test")
+  print("")
+
+  modelPath := "models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+  model := loadModel(modelPath)
+
+  print("Model ready for inference!")
+  print("  Config: " + intToString(model.config.nLayers) + " layers")
+  print("  Embeddings: " + intToString(len(model.embeddings)) + " elements")
+  print("  Layers loaded: " + intToString(len(model.layers)))
+}

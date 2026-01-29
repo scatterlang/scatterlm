@@ -1,0 +1,284 @@
+## Reactive Load Balancing for Scatter
+##
+## Provides reactive, event-driven load balancing with:
+## - Real-time response to load changes
+## - Predictive scaling using trend analysis
+## - Dynamic sensitivity adaptation
+## - Backpressure and load shedding
+
+@bridge("nim", "reactive_balance")
+
+# =============================================================================
+# Types
+# =============================================================================
+
+## Load event types detected by the reactive system
+type LoadEvent = enum {
+    Spike           ## Sudden load increase (>30% in <5s)
+    Drop            ## Sudden load decrease
+    GradualIncrease ## Slow but sustained increase
+    GradualDecrease ## Slow decrease
+    Stable          ## Load within normal variance
+    Critical        ## Load exceeds critical threshold
+    Recovery        ## Recovering from critical state
+}
+
+## Trend direction for load prediction
+type TrendDirection = enum {
+    Rising
+    Falling
+    Stable
+}
+
+## Backpressure levels applied to incoming requests
+type BackpressureLevel = enum {
+    None            ## Normal operation
+    Light           ## 10ms delay
+    Moderate        ## 50ms delay
+    Heavy           ## 200ms delay
+    Critical        ## Reject non-critical requests
+}
+
+## Load sample for recording metrics
+type LoadSample = struct {
+    timestamp: Float64
+    cpuUsage: Float64           ## 0.0-1.0
+    memoryUsage: Float64        ## 0.0-1.0
+    latencyMs: Float64
+    throughputTps: Float64
+    queueDepth: Int
+    activeRequests: Int
+}
+
+## Trend analysis result
+type LoadTrend = struct {
+    direction: TrendDirection
+    slope: Float64              ## Rate of change per second
+    confidence: Float64         ## 0.0-1.0
+    duration: Float64           ## How long this trend has been active
+}
+
+## Load prediction
+type LoadPrediction = struct {
+    predictedLoad: Float64
+    confidence: Float64
+    horizon: Float64            ## Seconds into future
+}
+
+## Reactive balancer configuration
+type ReactiveConfig = struct {
+    sensitivity: Float64        ## 0.0-1.0, how quickly to react
+    adaptiveSensitivity: Bool   ## Auto-adjust sensitivity
+    spikeThreshold: Float64     ## % change that triggers spike event
+    criticalThreshold: Float64  ## Load level that triggers critical
+    warningThreshold: Float64   ## Load level for warnings
+    loadSheddingEnabled: Bool
+}
+
+## Rebalance suggestion from the reactive system
+type RebalanceSuggestion = struct {
+    nodeId: String
+    shardId: Int
+    currentLoad: Float64
+    predictedLoad: Float64
+    trend: LoadTrend
+    backpressure: BackpressureLevel
+    shedRatio: Float64
+    suggestion: String
+    urgent: Bool
+}
+
+# =============================================================================
+# Reactive Balancer Interface
+# =============================================================================
+
+## Create a new reactive balancer for a shard
+@extern("newReactiveBalancer")
+fn createBalancer(
+    nodeId: String,
+    shardId: Int,
+    sensitivity: Float64 = 0.5,
+    adaptiveSensitivity: Bool = true
+) -> ReactiveBalancer
+
+## Record a load sample
+@extern("recordSample")
+fn recordSample(balancer: ReactiveBalancer, sample: LoadSample)
+
+## Record sample from current resource snapshot
+@extern("recordSampleFromResources")
+fn recordFromResources(
+    balancer: ReactiveBalancer,
+    latencyMs: Float64 = 0.0,
+    throughputTps: Float64 = 0.0,
+    queueDepth: Int = 0,
+    activeRequests: Int = 0
+)
+
+## Get current backpressure level
+@extern("getBackpressureLevel")
+fn getBackpressure(balancer: ReactiveBalancer) -> BackpressureLevel
+
+## Get delay in milliseconds for current backpressure
+@extern("getBackpressureDelay")
+fn getBackpressureDelay(balancer: ReactiveBalancer) -> Int
+
+## Check if a request should be accepted (load shedding)
+@extern("shouldAcceptRequest")
+fn shouldAcceptRequest(balancer: ReactiveBalancer, priority: Int = 1) -> Bool
+
+## Apply backpressure delay (async)
+@extern("applyBackpressure")
+async fn applyBackpressure(balancer: ReactiveBalancer)
+
+## Get current load trend
+@extern("analyzeTrend")
+fn getTrend(balancer: ReactiveBalancer) -> LoadTrend
+
+## Predict future load
+@extern("predictLoad")
+fn predictLoad(balancer: ReactiveBalancer, horizon: Float64 = 10.0) -> LoadPrediction
+
+## Check if rebalance should be triggered
+@extern("shouldTriggerRebalance")
+fn shouldRebalance(balancer: ReactiveBalancer) -> (should: Bool, reason: String)
+
+## Get rebalance suggestion
+@extern("getRebalanceSuggestion")
+fn getSuggestion(balancer: ReactiveBalancer) -> RebalanceSuggestion
+
+## Get current statistics
+@extern("getStats")
+fn getStats(balancer: ReactiveBalancer) -> Json
+
+# =============================================================================
+# Reactive Coordinator Interface
+# =============================================================================
+
+## Create a new reactive coordinator
+@extern("newReactiveCoordinator")
+fn createCoordinator(
+    checkInterval: Float64 = 1.0,
+    globalCooldown: Float64 = 30.0
+) -> ReactiveCoordinator
+
+## Add a balancer for a shard
+@extern("addBalancer")
+fn addBalancer(
+    coordinator: ReactiveCoordinator,
+    nodeId: String,
+    shardId: Int
+) -> ReactiveBalancer
+
+## Remove a balancer
+@extern("removeBalancer")
+fn removeBalancer(coordinator: ReactiveCoordinator, shardId: Int)
+
+## Get global backpressure level
+@extern("getGlobalBackpressure")
+fn getGlobalBackpressure(coordinator: ReactiveCoordinator) -> BackpressureLevel
+
+## Get global load summary
+@extern("getGlobalLoadSummary")
+fn getGlobalSummary(coordinator: ReactiveCoordinator) -> Json
+
+## Find rebalance candidates (overloaded -> underloaded pairs)
+@extern("findRebalanceCandidates")
+fn findCandidates(coordinator: ReactiveCoordinator) -> [(source: Int, target: Int, urgency: Float64)]
+
+## Start the reactive coordinator loop
+@extern("startCoordinator")
+fn startCoordinator(coordinator: ReactiveCoordinator)
+
+## Stop the reactive coordinator loop
+@extern("stopCoordinator")
+fn stopCoordinator(coordinator: ReactiveCoordinator)
+
+# =============================================================================
+# Event Callbacks
+# =============================================================================
+
+## Set callback for load events
+@extern("setOnLoadEvent")
+fn onLoadEvent(
+    balancer: ReactiveBalancer,
+    callback: fn(event: LoadEvent, sample: LoadSample)
+)
+
+## Set callback for backpressure changes
+@extern("setOnBackpressureChange")
+fn onBackpressureChange(
+    balancer: ReactiveBalancer,
+    callback: fn(oldLevel: BackpressureLevel, newLevel: BackpressureLevel)
+)
+
+## Set callback for rebalance needs
+@extern("setOnRebalanceNeeded")
+fn onRebalanceNeeded(
+    balancer: ReactiveBalancer,
+    callback: fn(predictedLoad: Float64, trend: LoadTrend)
+)
+
+# =============================================================================
+# High-Level API
+# =============================================================================
+
+## Create a reactive balancer with callbacks for common events
+fn createBalancerWithHandlers(
+    nodeId: String,
+    shardId: Int,
+    onSpike: fn() = nil,
+    onCritical: fn() = nil,
+    onRecovery: fn() = nil
+) -> ReactiveBalancer {
+    let balancer = createBalancer(nodeId, shardId)
+
+    if onSpike != nil or onCritical != nil or onRecovery != nil {
+        onLoadEvent(balancer, fn(event: LoadEvent, sample: LoadSample) {
+            match event {
+                LoadEvent.Spike -> if onSpike != nil { onSpike() }
+                LoadEvent.Critical -> if onCritical != nil { onCritical() }
+                LoadEvent.Recovery -> if onRecovery != nil { onRecovery() }
+                _ -> {}
+            }
+        })
+    }
+
+    return balancer
+}
+
+## Helper to check load and apply backpressure in one call
+async fn checkAndApplyBackpressure(
+    balancer: ReactiveBalancer,
+    priority: Int = 1
+) -> Bool {
+    ## Returns true if request should proceed, false if shed
+    if !shouldAcceptRequest(balancer, priority) {
+        return false
+    }
+
+    await applyBackpressure(balancer)
+    return true
+}
+
+## Get a simple load status string
+fn getLoadStatus(balancer: ReactiveBalancer) -> String {
+    let trend = getTrend(balancer)
+    let bp = getBackpressure(balancer)
+
+    let trendStr = match trend.direction {
+        TrendDirection.Rising -> "↑"
+        TrendDirection.Falling -> "↓"
+        TrendDirection.Stable -> "→"
+    }
+
+    let bpStr = match bp {
+        BackpressureLevel.None -> "OK"
+        BackpressureLevel.Light -> "LIGHT"
+        BackpressureLevel.Moderate -> "MODERATE"
+        BackpressureLevel.Heavy -> "HEAVY"
+        BackpressureLevel.Critical -> "CRITICAL"
+    }
+
+    return f"Load: {trendStr} | Backpressure: {bpStr}"
+}

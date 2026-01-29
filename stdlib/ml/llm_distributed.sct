@@ -1,0 +1,626 @@
+# Scatter Distributed LLM Inference
+# Native transformer implementation with automatic distribution
+#
+# This module implements transformer-based LLM inference that automatically
+# distributes across available nodes using Scatter's @parallel and @scopes
+
+# Note: We avoid importing result_specialized/option_specialized here
+# Instead, we define the specific Option type we need locally to avoid
+# issues with generic types and to keep dependencies minimal
+
+# =============================================================================
+# Core Tensor Types (Simplified)
+# =============================================================================
+
+# Multi-dimensional array for ML
+type Tensor struct {
+  data []float
+  shape []int
+  size int
+}
+
+# Quantized tensor (int8)
+type QTensor struct {
+  data []int     # Quantized int8 values
+  scales []float  # Dequantization scales per group
+  shape []int
+  size int
+  groupSize int  # Quantization group size (typically 32 or 64)
+}
+
+# Specialized Option type for Tensor (until generics are supported)
+type OptionTensor struct {
+  hasValue bool
+  value Tensor
+}
+
+# Helper functions for OptionTensor
+func someTensor(val Tensor) OptionTensor {
+  return OptionTensor{hasValue: true, value: val}
+}
+
+func noneTensor() OptionTensor {
+  return OptionTensor{hasValue: false, value: zeros([]int{0})}
+}
+
+func isSomeTensor(opt OptionTensor) bool {
+  return opt.hasValue
+}
+
+func unwrapTensor(opt OptionTensor) Tensor {
+  return opt.value
+}
+
+# =============================================================================
+# Model Configuration
+# =============================================================================
+
+type ModelConfig struct {
+  vocabSize int
+  hiddenSize int
+  numLayers int
+  numHeads int
+  maxSeqLen int
+  ffnHiddenSize int
+  useQuantization bool
+  quantBits int  # 4 or 8
+}
+
+# Create default GPT-2 small config
+func gpt2SmallConfig() ModelConfig {
+  return ModelConfig{
+    vocabSize: 50257,
+    hiddenSize: 768,
+    numLayers: 12,
+    numHeads: 12,
+    maxSeqLen: 1024,
+    ffnHiddenSize: 3072,
+    useQuantization: false,
+    quantBits: 8
+  }
+}
+
+# Create Llama-like config
+func llamaConfig(size string) ModelConfig {
+  if size == "7b" {
+    return ModelConfig{
+      vocabSize: 32000,
+      hiddenSize: 4096,
+      numLayers: 32,
+      numHeads: 32,
+      maxSeqLen: 2048,
+      ffnHiddenSize: 11008,
+      useQuantization: true,
+      quantBits: 4
+    }
+  }
+
+  # Default to 7B
+  return llamaConfig("7b")
+}
+
+# =============================================================================
+# Tensor Operations
+# =============================================================================
+
+# Create tensor from shape (zeros)
+func zeros(shape []int) Tensor {
+  size := 1
+  dimIdx := 0
+  while dimIdx < len(shape) {
+    size = size * shape[dimIdx]
+    dimIdx = dimIdx + 1
+  }
+
+  data := []float{}
+  # Initialize with zeros (array comprehension would be nice here)
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: size
+  }
+}
+
+# Matrix multiplication (simplified)
+@scopes:device,lan,distributed
+@parallel
+func matmul(a Tensor, b Tensor) Tensor {
+  # Assume a is [m, k] and b is [k, n]
+  # Result is [m, n]
+
+  m := a.shape[0]
+  k := a.shape[1]
+  n := b.shape[1]
+
+  result := zeros([]int{m, n})
+
+  # This would be distributed automatically by Scatter runtime
+  # Each node computes a subset of rows
+
+  return result
+}
+
+# Quantized matrix multiplication (int8)
+@scopes:device,lan,distributed
+@parallel
+func qMatmul(a QTensor, b QTensor) Tensor {
+  # Dequantize, multiply, and return float result
+  # In practice, this does int8 GEMM with scale correction
+
+  m := a.shape[0]
+  n := b.shape[1]
+
+  return zeros([]int{m, n})
+}
+
+# Element-wise operations
+func add(a Tensor, b Tensor) Tensor {
+  result := zeros(a.shape)
+  # Element-wise addition
+  return result
+}
+
+func multiply(a Tensor, b Tensor) Tensor {
+  result := zeros(a.shape)
+  # Element-wise multiplication
+  return result
+}
+
+# Activation functions
+func gelu(x Tensor) Tensor {
+  result := zeros(x.shape)
+  # GELU activation
+  return result
+}
+
+func softmax(x Tensor) Tensor {
+  result := zeros(x.shape)
+  # Softmax along last dimension
+  return result
+}
+
+# Layer normalization
+func layerNorm(x Tensor, gamma Tensor, beta Tensor, eps float) Tensor {
+  # Normalize across last dimension
+  # mean = E[x]
+  # var = E[(x - mean)^2]
+  # output = gamma * (x - mean) / sqrt(var + eps) + beta
+
+  return zeros(x.shape)
+}
+
+# =============================================================================
+# Attention Mechanism
+# =============================================================================
+
+type AttentionWeights struct {
+  qWeight QTensor  # Query projection
+  kWeight QTensor  # Key projection
+  vWeight QTensor  # Value projection
+  oWeight QTensor  # Output projection
+}
+
+# Attention output with cache
+type AttentionOutput struct {
+  result Tensor
+  cache OptionTensor
+}
+
+# Multi-head attention (distributed)
+@scopes:lan,distributed
+@parallel
+func multiHeadAttention(
+  x Tensor,
+  weights AttentionWeights,
+  numHeads int,
+  cache OptionTensor
+) AttentionOutput {
+  # Input: [batchSize, seqLen, hiddenSize]
+  # Output: [batchSize, seqLen, hiddenSize]
+
+  batchSize := x.shape[0]
+  seqLen := x.shape[1]
+  hiddenSize := x.shape[2]
+  headDim := hiddenSize / numHeads
+
+  # Project to Q, K, V
+  # This matmul is automatically distributed by @parallel
+  q := qMatmul(weights.qWeight, x)
+  k := qMatmul(weights.kWeight, x)
+  v := qMatmul(weights.vWeight, x)
+
+  # Reshape to [batch, numHeads, seqLen, headDim]
+  # Split across heads
+
+  # Compute attention scores: Q @ K^T / sqrt(d_k)
+  # scores = [batch, numHeads, seqLen, seqLen]
+
+  # Apply softmax
+  # attn = softmax(scores)
+
+  # Apply attention to values: attn @ V
+  # output = [batch, numHeads, seqLen, headDim]
+
+  # Concatenate heads and project
+  result := zeros(x.shape)
+
+  # Update KV cache for autoregressive generation
+  newCache := cache
+
+  return AttentionOutput{result: result, cache: newCache}
+}
+
+# =============================================================================
+# Feed-Forward Network
+# =============================================================================
+
+type FFNWeights struct {
+  w1 QTensor  # First projection
+  w2 QTensor  # Second projection
+}
+
+# Feed-forward network with GELU (distributed)
+@scopes:lan,distributed
+@parallel
+func feedForward(x Tensor, weights FFNWeights) Tensor {
+  # FFN(x) = W2 @ GELU(W1 @ x)
+
+  # First projection (hidden -> ffn_hidden)
+  hidden := qMatmul(weights.w1, x)
+
+  # GELU activation
+  activated := gelu(hidden)
+
+  # Second projection (ffn_hidden -> hidden)
+  output := qMatmul(weights.w2, activated)
+
+  return output
+}
+
+# =============================================================================
+# Transformer Layer
+# =============================================================================
+
+type TransformerLayer struct {
+  attnWeights AttentionWeights
+  ffnWeights FFNWeights
+  ln1Gamma Tensor
+  ln1Beta Tensor
+  ln2Gamma Tensor
+  ln2Beta Tensor
+}
+
+# Transformer layer output with cache
+type LayerOutput struct {
+  result Tensor
+  cache OptionTensor
+}
+
+# Single transformer layer (distributed)
+@scopes:lan,distributed
+@parallel
+func transformerLayer(
+  x Tensor,
+  layer TransformerLayer,
+  numHeads int,
+  cache OptionTensor
+) LayerOutput {
+  # Pre-norm architecture (like Llama)
+
+  # Layer norm 1
+  normalized1 := layerNorm(x, layer.ln1Gamma, layer.ln1Beta, 1e-5)
+
+  # Multi-head attention
+  attnOutput := multiHeadAttention(
+    normalized1,
+    layer.attnWeights,
+    numHeads,
+    cache
+  )
+
+  # Residual connection
+  x = add(x, attnOutput.result)
+
+  # Layer norm 2
+  normalized2 := layerNorm(x, layer.ln2Gamma, layer.ln2Beta, 1e-5)
+
+  # Feed-forward
+  ffnOut := feedForward(normalized2, layer.ffnWeights)
+
+  # Residual connection
+  output := add(x, ffnOut)
+
+  return LayerOutput{result: output, cache: attnOutput.cache}
+}
+
+# =============================================================================
+# Full Transformer Model
+# =============================================================================
+
+type TransformerModel struct {
+  config ModelConfig
+  embedding QTensor  # [vocabSize, hiddenSize]
+  layers []TransformerLayer
+  finalLnGamma Tensor
+  finalLnBeta Tensor
+  lmHead QTensor  # [hiddenSize, vocabSize]
+}
+
+# Forward output with caches
+type ForwardOutput struct {
+  logits Tensor
+  caches []OptionTensor
+}
+
+# Note: Result type for model loading omitted for now
+# Would need: type ResultModel struct { isOk bool; model TransformerModel; error string }
+
+# Forward pass through transformer (auto-distributed)
+@scopes:lan,distributed
+@parallel
+func transformerForward(
+  model TransformerModel,
+  inputIds []int,
+  caches []OptionTensor
+) ForwardOutput {
+  # Input: token IDs [batchSize, seqLen]
+  # Output: logits [batchSize, seqLen, vocabSize]
+
+  batchSize := 1
+  seqLen := len(inputIds)
+
+  # Embedding lookup
+  # x = embedding[inputIds]  # [seqLen, hiddenSize]
+  x := zeros([]int{seqLen, model.config.hiddenSize})
+
+  # Pass through all layers
+  newCaches := []OptionTensor{}
+
+  layerIdx := 0
+  while layerIdx < len(model.layers) {
+    layer := model.layers[layerIdx]
+    # Each layer processes in parallel across nodes
+    layerOut := transformerLayer(
+      x,
+      layer,
+      model.config.numHeads,
+      noneTensor()
+    )
+    x = layerOut.result
+    newCaches = append(newCaches, layerOut.cache)
+    layerIdx = layerIdx + 1
+  }
+
+  # Final layer norm
+  x = layerNorm(x, model.finalLnGamma, model.finalLnBeta, 1e-5)
+
+  # LM head projection to vocabulary
+  logits := qMatmul(model.lmHead, x)
+
+  return ForwardOutput{logits: logits, caches: newCaches}
+}
+
+# =============================================================================
+# Inference API
+# =============================================================================
+
+# Token generation output
+type GenerateOutput struct {
+  token int
+  caches []OptionTensor
+}
+
+# Token generation (greedy decoding)
+@scopes:lan,distributed
+func generateToken(
+  model TransformerModel,
+  inputIds []int,
+  caches []OptionTensor
+) GenerateOutput {
+  # Forward pass
+  fwdOut := transformerForward(model, inputIds, caches)
+
+  # Get logits for last token
+  lastLogits := fwdOut.logits  # [vocabSize]
+
+  # Greedy: argmax
+  # In practice, would sample from distribution
+  nextToken := 0  # Placeholder
+
+  return GenerateOutput{token: nextToken, caches: fwdOut.caches}
+}
+
+# Generate sequence (auto-distributed generation)
+@scopes:lan,distributed
+func generate(
+  model TransformerModel,
+  prompt []int,
+  maxNewTokens int,
+  temperature float
+) []int {
+  generatedIds := prompt
+  caches := []OptionTensor{}
+
+  # Initialize caches for each layer
+  layerIdx := 0
+  while layerIdx < len(model.layers) {
+    caches = append(caches, noneTensor())
+    layerIdx = layerIdx + 1
+  }
+
+  # Generate tokens one by one
+  tokensGenerated := 0
+  while tokensGenerated < maxNewTokens {
+    # Generate next token
+    genOut := generateToken(
+      model,
+      generatedIds,
+      caches
+    )
+
+    # Append to sequence
+    generatedIds = append(generatedIds, genOut.token)
+    caches = genOut.caches
+
+    # Check for EOS token
+    if genOut.token == 2 {  # Assuming EOS = 2
+      return generatedIds
+    }
+
+    tokensGenerated = tokensGenerated + 1
+  }
+
+  return generatedIds
+}
+
+# =============================================================================
+# Model Loading (Stub)
+# =============================================================================
+
+# Load model from checkpoint
+@owned
+@privacy:secret  # Model weights are sensitive
+func loadModel(path string, config ModelConfig) TransformerModel {
+  # In practice, would load weights from disk
+  # For now, return empty model
+
+  layers := []TransformerLayer{}
+
+  model := TransformerModel{
+    config: config,
+    embedding: QTensor{
+      data: []int{},
+      scales: []float{},
+      shape: []int{config.vocabSize, config.hiddenSize},
+      size: config.vocabSize * config.hiddenSize,
+      groupSize: 32
+    },
+    layers: layers,
+    finalLnGamma: zeros([]int{config.hiddenSize}),
+    finalLnBeta: zeros([]int{config.hiddenSize}),
+    lmHead: QTensor{
+      data: []int{},
+      scales: []float{},
+      shape: []int{config.hiddenSize, config.vocabSize},
+      size: config.hiddenSize * config.vocabSize,
+      groupSize: 32
+    }
+  }
+
+  return model
+}
+
+# =============================================================================
+# Distributed Inference Coordinator
+# =============================================================================
+
+# Shard model across multiple nodes
+@scopes:distributed
+@parallel
+func shardModel(
+  model TransformerModel,
+  numShards int
+) []TransformerModel {
+  # Split layers across shards
+  # Each shard gets a subset of layers
+
+  layersPerShard := model.config.numLayers / numShards
+  shards := []TransformerModel{}
+
+  return shards
+}
+
+# Pipeline parallel inference
+@scopes:distributed
+@parallel
+func pipelineInference(
+  shards []TransformerModel,
+  inputIds []int
+) Tensor {
+  # Each shard processes its layers
+  # Output of one shard becomes input of next
+
+  x := zeros([]int{len(inputIds), shards[0].config.hiddenSize})
+
+  shardIdx := 0
+  while shardIdx < len(shards) {
+    shard := shards[shardIdx]
+    # Process through this shard's layers
+    result := transformerForward(shard, inputIds, []OptionTensor{})
+    x = result.logits  # Use logits as output
+    shardIdx = shardIdx + 1
+  }
+
+  return x
+}
+
+# =============================================================================
+# High-Level API
+# =============================================================================
+
+type InferenceResult struct {
+  tokens []int
+  text string
+  latencyMs int
+  nodesUsed int
+}
+
+# Chat completion (distributed automatically)
+@scopes:distributed
+func chatCompletion(
+  model TransformerModel,
+  prompt string,
+  maxTokens int,
+  temperature float
+) InferenceResult {
+  # Tokenize prompt (stub)
+  inputIds := []int{1, 2, 3}  # Placeholder
+
+  # Generate
+  outputIds := generate(model, inputIds, maxTokens, temperature)
+
+  # Detokenize (stub)
+  text := "Generated response"
+
+  return InferenceResult{
+    tokens: outputIds,
+    text: text,
+    latencyMs: 0,
+    nodesUsed: 1
+  }
+}
+
+# Streaming generation (token by token)
+@scopes:distributed
+func streamingGeneration(model TransformerModel, prompt string, maxTokens int, onToken string) {
+  # Tokenize
+  inputIds := []int{1, 2, 3}
+
+  # Generate with callback for each token
+  generatedIds := inputIds
+  caches := []OptionTensor{}
+
+  layerIdx := 0
+  while layerIdx < len(model.layers) {
+    caches = append(caches, noneTensor())
+    layerIdx = layerIdx + 1
+  }
+
+  tokensGenerated := 0
+  while tokensGenerated < maxTokens {
+    genOut := generateToken(model, generatedIds, caches)
+
+    # Call callback with new token
+    tokenText := ""  # Would detokenize
+    onToken(genOut.token, tokenText)
+
+    generatedIds = append(generatedIds, genOut.token)
+    caches = genOut.caches
+
+    if nextToken == 2 {
+      return
+    }
+
+    tokensGenerated = tokensGenerated + 1
+  }
+}

@@ -1,0 +1,455 @@
+# Scatter Transformer Forward Pass
+# Complete transformer inference in pure Scatter
+# Builds on tensor_ops.sct (96% Scatter, 4% Nim for matmul SIMD)
+
+# Note: Only import tensor_ops to avoid name conflicts
+# tensor_ops already includes necessary math and array functions
+import stdlib/ml/tensor_ops
+
+# =============================================================================
+# Model Configuration
+# =============================================================================
+
+type TransformerConfig struct {
+  vocabSize int     # Size of vocabulary
+  hiddenSize int    # Model dimension (e.g., 768 for GPT-2 small)
+  numLayers int     # Number of transformer layers
+  numHeads int      # Number of attention heads
+  maxSeqLen int     # Maximum sequence length
+  ffnHiddenSize int # FFN intermediate size (typically 4 * hiddenSize)
+  eps float         # Layer norm epsilon (typically 1e-5)
+  useRoPE bool      # Use Rotary Position Embedding (Llama-style)
+}
+
+# =============================================================================
+# Model Weights (loaded from GGUF)
+# =============================================================================
+
+type TransformerWeights struct {
+  # Token embeddings
+  tokenEmbed Tensor  # [vocabSize, hiddenSize]
+
+  # Layer weights (one set per layer)
+  layers []LayerWeights
+
+  # Final layer norm
+  finalNormGamma Tensor  # [hiddenSize]
+  finalNormBeta Tensor   # [hiddenSize]
+
+  # Output projection (logits)
+  lmHead Tensor  # [hiddenSize, vocabSize]
+}
+
+type LayerWeights struct {
+  # Attention weights
+  attnWQ Tensor  # Query projection [hiddenSize, hiddenSize]
+  attnWK Tensor  # Key projection
+  attnWV Tensor  # Value projection
+  attnWO Tensor  # Output projection
+
+  # Attention layer norm
+  attnNormGamma Tensor  # [hiddenSize]
+  attnNormBeta Tensor   # [hiddenSize]
+
+  # Feed-forward network
+  ffnW1 Tensor  # First linear [hiddenSize, ffnHiddenSize]
+  ffnW2 Tensor  # Second linear [ffnHiddenSize, hiddenSize]
+
+  # FFN layer norm
+  ffnNormGamma Tensor  # [hiddenSize]
+  ffnNormBeta Tensor   # [hiddenSize]
+}
+
+# =============================================================================
+# Forward Pass - Complete Implementation
+# =============================================================================
+
+func transformerForward(
+  inputIds []int,
+  weights TransformerWeights,
+  config TransformerConfig
+) Tensor {
+  ## Complete forward pass through transformer
+  ## Returns logits: [seqLen, vocabSize]
+
+  seqLen := lenInt(inputIds)
+
+  # Step 1: Token embedding
+  hidden := embedTokens(inputIds, weights.tokenEmbed, config.hiddenSize)
+  # hidden: [seqLen, hiddenSize]
+
+  # Step 2: Process through all transformer layers
+  layerIdx := 0
+  while layerIdx < config.numLayers {
+    hidden = transformerLayer(hidden, weights.layers[layerIdx], config, layerIdx)
+    layerIdx = layerIdx + 1
+  }
+
+  # Step 3: Final layer normalization
+  hidden = layerNorm(hidden, weights.finalNormGamma, weights.finalNormBeta, config.eps)
+
+  # Step 4: Project to vocabulary (get logits)
+  logits := matmul(hidden, weights.lmHead)
+  # logits: [seqLen, vocabSize]
+
+  return logits
+}
+
+# =============================================================================
+# Transformer Layer (Attention + FFN + Residuals)
+# =============================================================================
+
+func transformerLayer(
+  x Tensor,
+  weights LayerWeights,
+  config TransformerConfig,
+  layerIdx int
+) Tensor {
+  ## Single transformer layer: Attention + FFN with residuals
+
+  # 1. Attention block with residual
+  normalized := layerNorm(x, weights.attnNormGamma, weights.attnNormBeta, config.eps)
+  attnOutput := attentionBlock(normalized, weights, config, layerIdx)
+  x = add(x, attnOutput)  # Residual connection
+
+  # 2. FFN block with residual
+  normalized = layerNorm(x, weights.ffnNormGamma, weights.ffnNormBeta, config.eps)
+  ffnOutput := ffnBlock(normalized, weights, config)
+  x = add(x, ffnOutput)  # Residual connection
+
+  return x
+}
+
+# =============================================================================
+# Attention Block (Multi-Head Attention)
+# =============================================================================
+
+func attentionBlock(
+  x Tensor,
+  weights LayerWeights,
+  config TransformerConfig,
+  position int
+) Tensor {
+  ## Multi-head self-attention
+  ## Input: [seqLen, hiddenSize]
+  ## Output: [seqLen, hiddenSize]
+
+  seqLen := x.shape[0]
+  hiddenSize := config.hiddenSize
+  numHeads := config.numHeads
+  headDim := hiddenSize / numHeads
+
+  # Project to Q, K, V
+  q := matmul(x, weights.attnWQ)  # [seqLen, hiddenSize]
+  k := matmul(x, weights.attnWK)
+  v := matmul(x, weights.attnWV)
+
+  # Reshape for multi-head: [seqLen, hiddenSize] -> [seqLen, numHeads, headDim]
+  q = reshapeForHeads(q, seqLen, numHeads, headDim)
+  k = reshapeForHeads(k, seqLen, numHeads, headDim)
+  v = reshapeForHeads(v, seqLen, numHeads, headDim)
+
+  # Apply RoPE if enabled
+  if config.useRoPE {
+    q = applyRoPE(q, position, numHeads, headDim)
+    k = applyRoPE(k, position, numHeads, headDim)
+  }
+
+  # Compute attention
+  attended := computeAttention(q, k, v, numHeads, headDim)
+
+  # Reshape back: [seqLen, numHeads, headDim] -> [seqLen, hiddenSize]
+  attended = reshape(attended, []int{seqLen, hiddenSize})
+
+  # Output projection
+  output := matmul(attended, weights.attnWO)
+
+  return output
+}
+
+# =============================================================================
+# Attention Computation (Pure Scatter)
+# =============================================================================
+
+func computeAttention(
+  q Tensor,
+  k Tensor,
+  v Tensor,
+  numHeads int,
+  headDim int
+) Tensor {
+  ## Scaled dot-product attention for all heads
+  ## Input: [seqLen, numHeads, headDim]
+  ## Output: [seqLen, numHeads, headDim]
+
+  seqLen := q.shape[0]
+  scale := 1.0 / sqrtFast(floatFromInt(headDim))
+
+  result := zeros([]int{seqLen, numHeads, headDim})
+
+  # Process each head
+  h := 0
+  while h < numHeads {
+    # For each query position
+    i := 0
+    while i < seqLen {
+      # Compute attention scores for this query
+      scores := zeros([]int{1, seqLen})
+
+      # Score = q[i,h] · k[j,h] for all j
+      j := 0
+      while j < seqLen {
+        score := 0.0
+        d := 0
+        while d < headDim {
+          qIdx := i * numHeads * headDim + h * headDim + d
+          kIdx := j * numHeads * headDim + h * headDim + d
+          score = score + q.data[qIdx] * k.data[kIdx]
+          d = d + 1
+        }
+        scores.data[j] = score * scale
+        j = j + 1
+      }
+
+      # Apply softmax
+      weights := softmax(scores)
+
+      # Weighted sum of values
+      d := 0
+      while d < headDim {
+        weighted := 0.0
+        j = 0
+        while j < seqLen {
+          vIdx := j * numHeads * headDim + h * headDim + d
+          weighted = weighted + weights.data[j] * v.data[vIdx]
+          j = j + 1
+        }
+        outIdx := i * numHeads * headDim + h * headDim + d
+        result.data[outIdx] = weighted
+        d = d + 1
+      }
+
+      i = i + 1
+    }
+    h = h + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Feed-Forward Network (Pure Scatter)
+# =============================================================================
+
+func ffnBlock(
+  x Tensor,
+  weights LayerWeights,
+  config TransformerConfig
+) Tensor {
+  ## Feed-forward network: linear -> activation -> linear
+  ## Input: [seqLen, hiddenSize]
+  ## Output: [seqLen, hiddenSize]
+
+  # First linear projection
+  hidden := matmul(x, weights.ffnW1)  # [seqLen, ffnHiddenSize]
+
+  # Activation (SILU for Llama, GELU for GPT)
+  hidden = silu(hidden)
+
+  # Second linear projection
+  output := matmul(hidden, weights.ffnW2)  # [seqLen, hiddenSize]
+
+  return output
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func embedTokens(inputIds []int, embedTable Tensor, hiddenSize int) Tensor {
+  ## Look up token embeddings
+  ## Returns: [seqLen, hiddenSize]
+
+  seqLen := lenInt(inputIds)
+  result := zeros([]int{seqLen, hiddenSize})
+
+  i := 0
+  while i < seqLen {
+    tokenId := inputIds[i]
+
+    # Copy embedding for this token
+    d := 0
+    while d < hiddenSize {
+      embedIdx := tokenId * hiddenSize + d
+      resultIdx := i * hiddenSize + d
+      result.data[resultIdx] = embedTable.data[embedIdx]
+      d = d + 1
+    }
+
+    i = i + 1
+  }
+
+  return result
+}
+
+func reshapeForHeads(x Tensor, seqLen int, numHeads int, headDim int) Tensor {
+  ## Reshape [seqLen, hiddenSize] -> [seqLen, numHeads, headDim]
+  ## Data layout: interleaved by head
+  return reshape(x, []int{seqLen, numHeads, headDim})
+}
+
+func applyRoPE(x Tensor, position int, numHeads int, headDim int) Tensor {
+  ## Apply Rotary Position Embedding to all heads
+  ## Input: [seqLen, numHeads, headDim]
+
+  seqLen := x.shape[0]
+  result := zeros(x.shape)
+
+  pos := 0
+  while pos < seqLen {
+    h := 0
+    while h < numHeads {
+      # Extract head data
+      headTensor := zeros([]int{1, headDim})
+      d := 0
+      while d < headDim {
+        idx := pos * numHeads * headDim + h * headDim + d
+        headTensor.data[d] = x.data[idx]
+        d = d + 1
+      }
+
+      # Apply RoPE
+      rotated := rotaryEmbedding(headTensor, position + pos, headDim)
+
+      # Write back
+      d = 0
+      while d < headDim {
+        idx := pos * numHeads * headDim + h * headDim + d
+        result.data[idx] = rotated.data[d]
+        d = d + 1
+      }
+
+      h = h + 1
+    }
+    pos = pos + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Sampling Functions (Pure Scatter)
+# =============================================================================
+
+func sampleGreedy(logits Tensor) int {
+  ## Greedy sampling: pick highest probability token
+  ## Input: logits [vocabSize]
+  ## Output: token ID
+  return argmax(logits)
+}
+
+func sampleWithTemperature(logits Tensor, temperature float) int {
+  ## Sample with temperature scaling
+  ## Higher temperature = more random, lower = more deterministic
+
+  # Scale logits by temperature
+  scaled := scale(logits, 1.0 / temperature)
+
+  # Apply softmax to get probabilities
+  probs := softmax(scaled)
+
+  # For now, just return argmax (would need random sampling)
+  return argmax(probs)
+}
+
+func sampleTopK(logits Tensor, k int) int {
+  ## Top-K sampling: only consider top K tokens
+  ## For now, simplified to greedy
+  return argmax(logits)
+}
+
+func sampleTopP(logits Tensor, p float) int {
+  ## Top-P (nucleus) sampling: consider smallest set with cumulative prob > p
+  ## For now, simplified to greedy
+  return argmax(logits)
+}
+
+# =============================================================================
+# Generation Loop
+# =============================================================================
+
+func generate(
+  prompt []int,
+  weights TransformerWeights,
+  config TransformerConfig,
+  maxNewTokens int,
+  temperature float
+) []int {
+  ## Auto-regressive generation
+  ## Returns: complete sequence including prompt
+
+  tokens := prompt
+  generated := 0
+
+  while generated < maxNewTokens {
+    # Forward pass on current sequence
+    logits := transformerForward(tokens, weights, config)
+
+    # Get logits for last position
+    seqLen := lenInt(tokens)
+    vocabSize := config.vocabSize
+
+    lastLogits := zeros([]int{1, vocabSize})
+    v := 0
+    while v < vocabSize {
+      lastLogits.data[v] = logits.data[(seqLen - 1) * vocabSize + v]
+      v = v + 1
+    }
+
+    # Sample next token
+    nextToken := sampleGreedy(lastLogits)
+
+    # Check for EOS (token ID 2 is typically EOS)
+    if nextToken == 2 {
+      break
+    }
+
+    # Append to sequence
+    tokens = appendInt(tokens, nextToken)
+    generated = generated + 1
+  }
+
+  return tokens
+}
+
+# =============================================================================
+# Configuration Helpers
+# =============================================================================
+
+func createGPT2SmallConfig() TransformerConfig {
+  ## GPT-2 Small configuration (117M parameters)
+  return TransformerConfig{
+    vocabSize: 50257,
+    hiddenSize: 768,
+    numLayers: 12,
+    numHeads: 12,
+    maxSeqLen: 1024,
+    ffnHiddenSize: 3072,  # 4 * 768
+    eps: 0.00001,
+    useRoPE: false  # GPT-2 uses learned positional embeddings
+  }
+}
+
+func createLlama2_7BConfig() TransformerConfig {
+  ## Llama 2 7B configuration
+  return TransformerConfig{
+    vocabSize: 32000,
+    hiddenSize: 4096,
+    numLayers: 32,
+    numHeads: 32,
+    maxSeqLen: 4096,
+    ffnHiddenSize: 11008,
+    eps: 0.00001,
+    useRoPE: true  # Llama uses RoPE
+  }
+}

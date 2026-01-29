@@ -1,0 +1,601 @@
+## Package tensor_ops provides high-performance tensor operations for LLM inference.
+##
+## This package implements core tensor operations including:
+## - Basic tensor creation and manipulation
+## - Element-wise operations (add, mul, etc.)
+## - Matrix multiplication (GEMM)
+## - Activation functions (softmax, silu, gelu)
+## - Normalization (LayerNorm, RMSNorm)
+## - Quantized operations (Q4, Q8) for memory efficiency
+
+import math
+
+# =============================================================================
+# Core Tensor Structure
+# =============================================================================
+
+## TensorShape describes the dimensions and rank of a tensor.
+## The ndim field is automatically calculated from the dims array.
+type TensorShape struct {
+  ## Dimension sizes (e.g., [batch, seq_len, hidden_dim])
+  dims []int
+
+  ## Number of dimensions (automatically set)
+  ndim int
+}
+
+## TensorDtype specifies the data type and quantization format.
+## Quantized formats (Q4_0, Q8_0) trade precision for memory efficiency.
+type TensorDtype enum {
+  Float32  # Standard 32-bit floating point
+  Float16  # Half precision (16-bit)
+  Int8     # 8-bit integer
+  Int32    # 32-bit integer
+  Q4_0     # 4-bit quantized (32 values per block)
+  Q8_0     # 8-bit quantized
+}
+
+## Tensor represents a multi-dimensional array with quantization support.
+## It stores numerical data in row-major layout with stride information
+## for efficient memory access patterns.
+##
+## Example:
+##   t := zeros([]int{3, 4})  # Create 3x4 tensor of zeros
+##   val := get(t, 1, 2)      # Access element at [1, 2]
+@privacy:public
+type Tensor struct {
+  ## Raw data storage in row-major format
+  data []float
+
+  ## Shape information (dimensions)
+  shape TensorShape
+
+  ## Data type (Float32, Q4_0, Q8_0, etc.)
+  dtype TensorDtype
+
+  ## Stride information for memory access
+  strides []int
+}
+
+## Creates a TensorShape from dimension sizes.
+## The ndim field is automatically set to len(dims).
+func makeShape(dims []int) TensorShape {
+  return TensorShape{
+    dims: dims,
+    ndim: len(dims)
+  }
+}
+
+## Calculates the total number of elements in a tensor.
+## Returns the product of all dimensions.
+##
+## Performance: O(n) where n is the number of dimensions
+func numel(shape TensorShape) int {
+  total := 1
+  for i := 0; i < shape.ndim; i = i + 1 {
+    total = total * shape.dims[i]
+  }
+  return total
+}
+
+## Calculates strides for row-major memory layout.
+## Strides determine how many elements to skip when moving along each dimension.
+##
+## Example:
+##   For shape [3, 4], strides are [4, 1]
+##   Element at [i, j] is at index: i*4 + j*1
+func calculateStrides(shape TensorShape) []int {
+  strides := []int{}
+  stride := 1
+
+  # Build strides from right to left
+  for i := shape.ndim - 1; i >= 0; i = i - 1 {
+    strides = append([]int{stride}, strides)
+    stride = stride * shape.dims[i]
+  }
+
+  return strides
+}
+
+## Creates a tensor filled with zeros.
+## Memory is allocated and initialized to 0.0 with Float32 dtype.
+##
+## Performance: O(n) where n is the product of dimensions
+##
+## Example:
+##   t := zeros([]int{2, 3})  # Creates 2x3 matrix of zeros
+func zeros(dims []int) Tensor {
+  shape := makeShape(dims)
+  size := numel(shape)
+
+  data := []float{}
+  for i := 0; i < size; i = i + 1 {
+    data = append(data, 0.0)
+  }
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    dtype: TensorDtype.Float32,
+    strides: calculateStrides(shape)
+  }
+}
+
+## Creates a tensor filled with ones.
+## More efficient than manual initialization.
+##
+## Example:
+##   t := ones([]int{3, 3})  # Creates 3x3 identity-like matrix
+func ones(dims []int) Tensor {
+  t := zeros(dims)
+  for i := 0; i < len(t.data); i = i + 1 {
+    t.data[i] = 1.0
+  }
+  return t
+}
+
+## Creates a tensor with random values from a normal distribution.
+## Used for weight initialization in neural networks.
+##
+## Note: Uses simplified random generation. Production code should use
+## proper Gaussian distribution (Box-Muller transform).
+func randn(dims []int) Tensor {
+  t := zeros(dims)
+  for i := 0; i < len(t.data); i = i + 1 {
+    # Simple random initialization (would use proper random in production)
+    t.data[i] = math.rand() - 0.5
+  }
+  return t
+}
+
+# =============================================================================
+# Element-wise Operations
+# =============================================================================
+
+## Performs element-wise addition of two tensors.
+## Returns a new tensor where c[i] = a[i] + b[i].
+##
+## Requirements: Both tensors must have the same shape.
+func add(a Tensor, b Tensor) Tensor {
+  # Element-wise addition: c[i] = a[i] + b[i]
+  result := zeros(a.shape.dims)
+
+  for i := 0; i < len(a.data); i = i + 1 {
+    result.data[i] = a.data[i] + b.data[i]
+  }
+
+  return result
+}
+
+## Performs element-wise subtraction of two tensors.
+## Returns a new tensor where c[i] = a[i] - b[i].
+func sub(a Tensor, b Tensor) Tensor {
+  result := zeros(a.shape.dims)
+
+  for i := 0; i < len(a.data); i = i + 1 {
+    result.data[i] = a.data[i] - b.data[i]
+  }
+
+  return result
+}
+
+## Performs element-wise multiplication (Hadamard product).
+## Returns a new tensor where c[i] = a[i] * b[i].
+##
+## Note: This is NOT matrix multiplication. Use matmul for that.
+func mul(a Tensor, b Tensor) Tensor {
+  # Element-wise multiplication (Hadamard product)
+  result := zeros(a.shape.dims)
+
+  for i := 0; i < len(a.data); i = i + 1 {
+    result.data[i] = a.data[i] * b.data[i]
+  }
+
+  return result
+}
+
+## Performs element-wise division.
+## Returns a new tensor where c[i] = a[i] / b[i].
+func div(a Tensor, b Tensor) Tensor {
+  result := zeros(a.shape.dims)
+
+  for i := 0; i < len(a.data); i = i + 1 {
+    result.data[i] = a.data[i] / b.data[i]
+  }
+
+  return result
+}
+
+## Multiplies all elements by a scalar value.
+## Returns a new tensor where result[i] = t[i] * scalar.
+func scale(t Tensor, scalar float) Tensor {
+  # Multiply all elements by scalar
+  result := zeros(t.shape.dims)
+
+  for i := 0; i < len(t.data); i = i + 1 {
+    result.data[i] = t.data[i] * scalar
+  }
+
+  return result
+}
+
+# =============================================================================
+# Matrix Multiplication (GEMM)
+# =============================================================================
+
+## Matrix multiplication (General Matrix Multiply).
+## Computes C = A @ B where A is [m, k] and B is [k, n].
+##
+## Requirements:
+##   - A.shape.dims[1] must equal B.shape.dims[0] (inner dimensions)
+##   - Both tensors must be 2-dimensional
+##
+## Performance: O(m * n * k) operations
+##
+## Example:
+##   A := randn([]int{3, 4})  # 3x4 matrix
+##   B := randn([]int{4, 5})  # 4x5 matrix
+##   C := matmul(A, B)        # 3x5 result
+@parallel
+func matmul(a Tensor, b Tensor) Tensor {
+  # Matrix multiplication: C = A @ B
+  # A: [m, k], B: [k, n] -> C: [m, n]
+
+  m := a.shape.dims[0]
+  k := a.shape.dims[1]
+  n := b.shape.dims[1]
+
+  result := zeros([]int{m, n})
+
+  # Naive implementation - would use optimized BLAS in production
+  for i := 0; i < m; i = i + 1 {
+    for j := 0; j < n; j = j + 1 {
+      sum := 0.0
+
+      for p := 0; p < k; p = p + 1 {
+        aIdx := i * k + p
+        bIdx := p * n + j
+        sum = sum + a.data[aIdx] * b.data[bIdx]
+      }
+
+      cIdx := i * n + j
+      result.data[cIdx] = sum
+    }
+  }
+
+  return result
+}
+
+## Transposes a 2D matrix.
+## Converts rows to columns and columns to rows.
+##
+## Example:
+##   A := [[1, 2], [3, 4]]  # 2x2 matrix
+##   B := transpose(A)       # [[1, 3], [2, 4]]
+func transpose(t Tensor) Tensor {
+  # Transpose 2D matrix
+  if t.shape.ndim != 2 {
+    return t  # Only support 2D for now
+  }
+
+  rows := t.shape.dims[0]
+  cols := t.shape.dims[1]
+
+  result := zeros([]int{cols, rows})
+
+  for i := 0; i < rows; i = i + 1 {
+    for j := 0; j < cols; j = j + 1 {
+      srcIdx := i * cols + j
+      dstIdx := j * rows + i
+      result.data[dstIdx] = t.data[srcIdx]
+    }
+  }
+
+  return result
+}
+
+# =============================================================================
+# Activation Functions
+# =============================================================================
+
+## ReLU (Rectified Linear Unit) activation function.
+## Returns max(0, x) for each element.
+##
+## Used in: Hidden layers of neural networks
+## Properties: Non-linear, sparse activation
+func relu(t Tensor) Tensor {
+  # ReLU: max(0, x)
+  result := zeros(t.shape.dims)
+
+  for i := 0; i < len(t.data); i = i + 1 {
+    if t.data[i] > 0.0 {
+      result.data[i] = t.data[i]
+    } else {
+      result.data[i] = 0.0
+    }
+  }
+
+  return result
+}
+
+## SiLU (Sigmoid Linear Unit) activation function, also known as Swish.
+## Computes x * sigmoid(x) for each element.
+##
+## Used in: Modern transformers (Mistral, Llama)
+## Properties: Smooth, non-monotonic, better gradient flow than ReLU
+func silu(t Tensor) Tensor {
+  # SiLU (Swish): x * sigmoid(x)
+  result := zeros(t.shape.dims)
+
+  for i := 0; i < len(t.data); i = i + 1 {
+    x := t.data[i]
+    sigmoid := 1.0 / (1.0 + math.exp(-x))
+    result.data[i] = x * sigmoid
+  }
+
+  return result
+}
+
+## GELU (Gaussian Error Linear Unit) activation function.
+## Computes 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
+##
+## Used in: BERT, GPT-2, many transformers
+## Properties: Smooth approximation of ReLU with better gradients
+func gelu(t Tensor) Tensor {
+  # GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+  result := zeros(t.shape.dims)
+
+  for i := 0; i < len(t.data); i = i + 1 {
+    x := t.data[i]
+
+    # Approximate GELU
+    x3 := x * x * x
+    inner := 0.7978845608 * (x + 0.044715 * x3)
+    tanh := math.tanh(inner)
+
+    result.data[i] = 0.5 * x * (1.0 + tanh)
+  }
+
+  return result
+}
+
+func softmax(t Tensor) Tensor {
+  # Softmax: exp(x_i) / sum(exp(x_j))
+  result := zeros(t.shape.dims)
+
+  # Find max for numerical stability
+  maxVal := t.data[0]
+  for i := 1; i < len(t.data); i = i + 1 {
+    if t.data[i] > maxVal {
+      maxVal = t.data[i]
+    }
+  }
+
+  # Compute exp(x - max) and sum
+  sumExp := 0.0
+  for i := 0; i < len(t.data); i = i + 1 {
+    expVal := math.exp(t.data[i] - maxVal)
+    result.data[i] = expVal
+    sumExp = sumExp + expVal
+  }
+
+  # Normalize
+  for i := 0; i < len(result.data); i = i + 1 {
+    result.data[i] = result.data[i] / sumExp
+  }
+
+  return result
+}
+
+# =============================================================================
+# Normalization
+# =============================================================================
+
+func layerNorm(t Tensor, gamma Tensor, beta Tensor, epsilon float) Tensor {
+  # Layer Normalization: (x - mean) / sqrt(var + eps) * gamma + beta
+  result := zeros(t.shape.dims)
+
+  # Calculate mean
+  mean := 0.0
+  for i := 0; i < len(t.data); i = i + 1 {
+    mean = mean + t.data[i]
+  }
+  mean = mean / toFloat(len(t.data))
+
+  # Calculate variance
+  variance := 0.0
+  for i := 0; i < len(t.data); i = i + 1 {
+    diff := t.data[i] - mean
+    variance = variance + diff * diff
+  }
+  variance = variance / toFloat(len(t.data))
+
+  # Normalize
+  stddev := math.sqrt(variance + epsilon)
+  for i := 0; i < len(t.data); i = i + 1 {
+    normalized := (t.data[i] - mean) / stddev
+    result.data[i] = normalized * gamma.data[i] + beta.data[i]
+  }
+
+  return result
+}
+
+func rmsNorm(t Tensor, weight Tensor, epsilon float) Tensor {
+  # RMS Normalization: x / rms(x) * weight
+  # Used in Llama models
+  result := zeros(t.shape.dims)
+
+  # Calculate RMS
+  sumSquares := 0.0
+  for i := 0; i < len(t.data); i = i + 1 {
+    sumSquares = sumSquares + t.data[i] * t.data[i]
+  }
+  rms := math.sqrt(sumSquares / toFloat(len(t.data)) + epsilon)
+
+  # Normalize and scale
+  for i := 0; i < len(t.data); i = i + 1 {
+    result.data[i] = (t.data[i] / rms) * weight.data[i]
+  }
+
+  return result
+}
+
+# =============================================================================
+# Quantization Support
+# =============================================================================
+
+type Q4Block struct {
+  # 4-bit quantization block (32 values per block)
+  delta float           # Scale factor
+  values []byte         # 16 bytes (2 values per byte)
+}
+
+type Q8Block struct {
+  # 8-bit quantization block
+  delta float
+  values []byte         # 32 bytes (1 value per byte)
+}
+
+func quantizeQ4(t Tensor) []Q4Block {
+  # Quantize Float32 tensor to Q4_0 format
+  blocks := []Q4Block{}
+  blockSize := 32
+
+  for i := 0; i < len(t.data); i = i + blockSize {
+    block := quantizeBlockQ4(t.data, i, blockSize)
+    blocks = append(blocks, block)
+  }
+
+  return blocks
+}
+
+func quantizeBlockQ4(data []float, start int, size int) Q4Block {
+  # Find min/max in block
+  minVal := data[start]
+  maxVal := data[start]
+
+  end := start + size
+  if end > len(data) {
+    end = len(data)
+  }
+
+  for i := start; i < end; i = i + 1 {
+    if data[i] < minVal {
+      minVal = data[i]
+    }
+    if data[i] > maxVal {
+      maxVal = data[i]
+    }
+  }
+
+  # Calculate scale
+  delta := (maxVal - minVal) / 15.0  # 4-bit: 0-15 range
+
+  # Quantize values (simplified - real implementation packs 2 per byte)
+  values := []byte{}
+  for i := start; i < end; i = i + 1 {
+    quantized := ((data[i] - minVal) / delta)
+    values = append(values, toByte(quantized))
+  }
+
+  return Q4Block{
+    delta: delta,
+    values: values
+  }
+}
+
+func dequantizeQ4(blocks []Q4Block) Tensor {
+  # Dequantize Q4 blocks back to Float32
+  blockSize := 32
+  totalSize := len(blocks) * blockSize
+
+  result := zeros([]int{totalSize})
+
+  for blockIdx := 0; blockIdx < len(blocks); blockIdx = blockIdx + 1 {
+    block := blocks[blockIdx]
+    offset := blockIdx * blockSize
+
+    for i := 0; i < len(block.values); i = i + 1 {
+      idx := offset + i
+      if idx < len(result.data) {
+        result.data[idx] = toFloat(block.values[i]) * block.delta
+      }
+    }
+  }
+
+  return result
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+func toFloat(x int) float {
+  # Convert int to float
+  return 0.0 + toFloatImpl(x)
+}
+
+func toFloatImpl(x int) float {
+  # Implementation would be in runtime
+  return 0.0
+}
+
+func toByte(x float) byte {
+  # Convert float to byte (0-255)
+  val := x
+  if val < 0.0 {
+    val = 0.0
+  }
+  if val > 255.0 {
+    val = 255.0
+  }
+  return toByteImpl(val)
+}
+
+func toByteImpl(x float) byte {
+  # Implementation would be in runtime
+  return 0
+}
+
+func printTensor(t Tensor, name string) {
+  print("Tensor:", name)
+  print("  Shape:", t.shape.dims)
+  print("  Dtype:", t.dtype)
+  print("  Numel:", numel(t.shape))
+
+  # Print first few values
+  maxPrint := 10
+  if len(t.data) < maxPrint {
+    maxPrint = len(t.data)
+  }
+
+  print("  Data (first", maxPrint, "):")
+  for i := 0; i < maxPrint; i = i + 1 {
+    print("    [", i, "]:", t.data[i])
+  }
+}
+
+# =============================================================================
+# Performance-Critical Operations (Would use SIMD/GPU)
+# =============================================================================
+
+# These functions would be optimized with:
+# - SIMD instructions (AVX2, NEON)
+# - GPU kernels (CUDA, Metal)
+# - BLAS libraries (OpenBLAS, MKL)
+# - Quantized GEMM kernels
+
+@parallel
+func matmulOptimized(a Tensor, b Tensor) Tensor {
+  # In production, this would call optimized BLAS
+  # For now, use naive implementation
+  return matmul(a, b)
+}
+
+@parallel
+func matmulQ4(a Tensor, bQuantized []Q4Block) Tensor {
+  # Optimized Q4 matrix multiplication
+  # Dequantize on-the-fly during GEMM for memory efficiency
+  b := dequantizeQ4(bQuantized)
+  return matmul(a, b)
+}

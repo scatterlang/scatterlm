@@ -1,0 +1,108 @@
+# GPU Tensor Operations
+# Uses Apple Accelerate (BLAS/vDSP) for hardware-accelerated operations
+# Automatically uses Apple Neural Engine and GPU on M-series chips
+
+# =============================================================================
+# Types
+# =============================================================================
+
+type Tensor struct {
+  data []float
+  shape []int
+  size int
+}
+
+# =============================================================================
+# GPU Initialization
+# =============================================================================
+
+@bridge
+func initGPUAcceleration()
+
+@bridge
+func getGPUInfo() string
+
+# =============================================================================
+# GPU Matrix Operations
+# =============================================================================
+
+# GPU-accelerated matrix multiplication
+# Uses BLAS SGEMM which leverages Apple Accelerate framework
+# a: [m, k], b: [k, n] -> result: [m, n]
+@bridge
+func gpuMatmul(a Tensor, b Tensor) Tensor
+
+# GPU-accelerated matrix multiplication with transposed B
+# a: [m, k], b: [n, k] -> result: [m, n]  (B is transposed internally)
+@bridge
+func gpuMatmulTransB(a Tensor, b Tensor) Tensor
+
+# =============================================================================
+# GPU Vector Operations
+# =============================================================================
+
+# GPU-accelerated element-wise addition
+@bridge
+func gpuAdd(a []float, b []float) []float
+
+# GPU-accelerated element-wise multiplication
+@bridge
+func gpuMul(a []float, b []float) []float
+
+# =============================================================================
+# GPU Activation Functions
+# =============================================================================
+
+# GPU-accelerated SiLU (Swish): x * sigmoid(x)
+# Used in Mistral, Llama, etc.
+@bridge
+func gpuSilu(x []float) []float
+
+# GPU-accelerated GELU activation
+# GELU(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+@bridge
+func gpuGelu(x []float) []float
+
+# GPU-accelerated softmax
+@bridge
+func gpuSoftmax(x []float) []float
+
+# =============================================================================
+# GPU Normalization
+# =============================================================================
+
+# GPU-accelerated RMS normalization
+# output = x / sqrt(mean(x^2) + eps) * weight
+@bridge
+func gpuRmsNorm(x []float, weight []float, eps float) []float
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func createTensor(data []float, rows int, cols int) Tensor {
+  mut shape := []int{}
+  shape = append(shape, rows)
+  shape = append(shape, cols)
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: rows * cols
+  }
+}
+
+func tensorFromVec(data []float, size int) Tensor {
+  mut shape := []int{}
+  shape = append(shape, size)
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: size
+  }
+}
+
+# Print GPU info
+func printGPUInfo() {
+  info := getGPUInfo()
+  print("GPU: " + info)
+}

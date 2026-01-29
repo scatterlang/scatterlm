@@ -1,0 +1,565 @@
+# Streaming Token Generation for LLM Inference
+# Provides token-by-token generation with callbacks and stop conditions
+
+import tensor_ops
+import kv_cache
+import sampling
+
+# =============================================================================
+# Types
+# =============================================================================
+
+type GenerationConfig struct {
+  maxTokens int           # Maximum tokens to generate
+  maxTime float           # Maximum generation time (seconds)
+  stopTokens []int        # Token IDs that trigger stop
+  stopStrings []string    # Strings that trigger stop
+  streamCallback bool     # Enable streaming callbacks
+}
+
+type GenerationResult struct {
+  tokens []int            # Generated token IDs
+  text string             # Decoded text
+  stopReason string       # Why generation stopped
+  tokensGenerated int
+  timeElapsed float       # Seconds
+  tokensPerSecond float
+}
+
+type GenerationContext struct {
+  config GenerationConfig
+  samplingCtx SamplingContext
+  cache KVCache
+  startTime float
+  tokenCount int
+  stopped bool
+  stopReason string
+}
+
+type StreamCallback struct {
+  enabled bool
+  # Callback function would be here in real implementation
+}
+
+# =============================================================================
+# Default Configurations
+# =============================================================================
+
+func defaultGenerationConfig() GenerationConfig {
+  return GenerationConfig{
+    maxTokens: 512,
+    maxTime: 30.0,
+    stopTokens: []int{1, 2},  # EOS, BOS
+    stopStrings: []string{"</s>", "<|endoftext|>"},
+    streamCallback: false
+  }
+}
+
+func shortGenerationConfig() GenerationConfig {
+  return GenerationConfig{
+    maxTokens: 128,
+    maxTime: 10.0,
+    stopTokens: []int{1, 2},
+    stopStrings: []string{"</s>"},
+    streamCallback: true
+  }
+}
+
+func longGenerationConfig() GenerationConfig {
+  return GenerationConfig{
+    maxTokens: 2048,
+    maxTime: 120.0,
+    stopTokens: []int{1, 2},
+    stopStrings: []string{"</s>", "<|endoftext|>"},
+    streamCallback: true
+  }
+}
+
+# =============================================================================
+# Generation Context
+# =============================================================================
+
+func initGenerationContext(
+  config GenerationConfig,
+  samplingConfig SamplingConfig,
+  cacheConfig CacheConfig
+) GenerationContext {
+  return GenerationContext{
+    config: config,
+    samplingCtx: initSamplingContext(samplingConfig, 32000),  # Typical vocab size
+    cache: initKVCache(cacheConfig),
+    startTime: getCurrentTime(),
+    tokenCount: 0,
+    stopped: false,
+    stopReason: ""
+  }
+}
+
+# =============================================================================
+# Stop Conditions
+# =============================================================================
+
+func checkStopConditions(ctx GenerationContext, tokenId int, decodedText string) (bool, string) {
+  # Check if we should stop generation
+
+  # Max tokens reached
+  if ctx.tokenCount >= ctx.config.maxTokens {
+    return (true, "max_tokens")
+  }
+
+  # Max time exceeded
+  elapsed := getCurrentTime() - ctx.startTime
+  if elapsed >= ctx.config.maxTime {
+    return (true, "max_time")
+  }
+
+  # Stop token encountered
+  for i := 0; i < len(ctx.config.stopTokens); i = i + 1 {
+    if tokenId == ctx.config.stopTokens[i] {
+      return (true, "stop_token")
+    }
+  }
+
+  # Stop string encountered
+  for i := 0; i < len(ctx.config.stopStrings); i = i + 1 {
+    if contains(decodedText, ctx.config.stopStrings[i]) {
+      return (true, "stop_string")
+    }
+  }
+
+  return (false, "")
+}
+
+# =============================================================================
+# Streaming Generation
+# =============================================================================
+
+func generateStream(
+  ctx GenerationContext,
+  promptTokens []int,
+  forwardFunc func([]int, KVCache) (Tensor, KVCache),
+  decodeFunc func(int) string
+) GenerationResult {
+  # Main streaming generation loop
+  #
+  # Parameters:
+  #   ctx: Generation context with config
+  #   promptTokens: Initial prompt token IDs
+  #   forwardFunc: Model forward pass (tokens, cache) -> (logits, updated_cache)
+  #   decodeFunc: Token ID to string decoder
+  #
+  # Returns:
+  #   GenerationResult with all generated tokens
+
+  generatedTokens := []int{}
+  generatedText := ""
+  currentTokens := promptTokens
+
+  # Process prompt through model
+  (logits, updatedCache) := forwardFunc(promptTokens, ctx.cache)
+  ctx.cache = updatedCache
+
+  # Generation loop
+  for ctx.tokenCount < ctx.config.maxTokens {
+    # Sample next token
+    (nextToken, updatedSamplingCtx) := sampleToken(logits, ctx.samplingCtx)
+    ctx.samplingCtx = updatedSamplingCtx
+
+    # Decode token to text
+    tokenText := decodeFunc(nextToken)
+    generatedText = generatedText + tokenText
+
+    # Add to generated tokens
+    generatedTokens = append(generatedTokens, nextToken)
+    ctx.tokenCount = ctx.tokenCount + 1
+
+    # Streaming callback (would emit token here)
+    if ctx.config.streamCallback {
+      # onTokenGenerated(nextToken, tokenText)
+      print(tokenText)  # Simple print for now
+    }
+
+    # Check stop conditions
+    (shouldStop, reason) := checkStopConditions(ctx, nextToken, generatedText)
+    if shouldStop {
+      ctx.stopped = true
+      ctx.stopReason = reason
+      break
+    }
+
+    # Forward pass with new token
+    currentTokens = []int{nextToken}
+    (logits, updatedCache) = forwardFunc(currentTokens, ctx.cache)
+    ctx.cache = updatedCache
+  }
+
+  # Calculate statistics
+  elapsed := getCurrentTime() - ctx.startTime
+  tokensPerSec := 0.0
+  if elapsed > 0.0 {
+    tokensPerSec = toFloat(ctx.tokenCount) / elapsed
+  }
+
+  # Final stop reason
+  if not ctx.stopped {
+    ctx.stopReason = "max_tokens"
+  }
+
+  return GenerationResult{
+    tokens: generatedTokens,
+    text: generatedText,
+    stopReason: ctx.stopReason,
+    tokensGenerated: ctx.tokenCount,
+    timeElapsed: elapsed,
+    tokensPerSecond: tokensPerSec
+  }
+}
+
+# =============================================================================
+# Batch Generation
+# =============================================================================
+
+type BatchGenerationRequest struct {
+  prompts [][]int
+  configs []GenerationConfig
+}
+
+type BatchGenerationResult struct {
+  results []GenerationResult
+  totalTime float
+}
+
+func generateBatch(
+  requests BatchGenerationRequest,
+  samplingConfig SamplingConfig,
+  cacheConfig CacheConfig,
+  forwardFunc func([]int, KVCache) (Tensor, KVCache),
+  decodeFunc func(int) string
+) BatchGenerationResult {
+  # Generate multiple sequences in batch
+  # Note: This is a simple sequential implementation
+  # Production would use actual batched inference
+
+  results := []GenerationResult{}
+  startTime := getCurrentTime()
+
+  for i := 0; i < len(requests.prompts); i = i + 1 {
+    ctx := initGenerationContext(
+      requests.configs[i],
+      samplingConfig,
+      cacheConfig
+    )
+
+    result := generateStream(
+      ctx,
+      requests.prompts[i],
+      forwardFunc,
+      decodeFunc
+    )
+
+    results = append(results, result)
+  }
+
+  totalTime := getCurrentTime() - startTime
+
+  return BatchGenerationResult{
+    results: results,
+    totalTime: totalTime
+  }
+}
+
+# =============================================================================
+# Speculative Decoding
+# =============================================================================
+
+type SpeculativeConfig struct {
+  draftModelSize int      # Size of draft model
+  verifyThreshold float   # Confidence threshold for acceptance
+  maxDraftTokens int      # Max tokens to draft ahead
+}
+
+func generateSpeculative(
+  ctx GenerationContext,
+  promptTokens []int,
+  draftForwardFunc func([]int, KVCache) (Tensor, KVCache),
+  targetForwardFunc func([]int, KVCache) (Tensor, KVCache),
+  decodeFunc func(int) string,
+  specConfig SpeculativeConfig
+) GenerationResult {
+  # Speculative decoding: use small draft model to generate candidates
+  # then verify with larger target model
+  #
+  # This can speed up generation 2-3x with minimal quality loss
+
+  generatedTokens := []int{}
+  generatedText := ""
+
+  # Process prompt
+  (logits, cache) := targetForwardFunc(promptTokens, ctx.cache)
+
+  for ctx.tokenCount < ctx.config.maxTokens {
+    # Draft phase: generate N tokens with draft model
+    draftTokens := []int{}
+    draftCache := cache
+
+    for d := 0; d < specConfig.maxDraftTokens; d = d + 1 {
+      (draftLogits, updatedDraftCache) := draftForwardFunc(
+        if len(draftTokens) == 0 { promptTokens } else { draftTokens },
+        draftCache
+      )
+      draftCache = updatedDraftCache
+
+      (draftToken, updatedSamplingCtx) := sampleToken(draftLogits, ctx.samplingCtx)
+      ctx.samplingCtx = updatedSamplingCtx
+
+      draftTokens = append(draftTokens, draftToken)
+    }
+
+    # Verify phase: check draft tokens with target model
+    (targetLogits, updatedCache) := targetForwardFunc(draftTokens, cache)
+    cache = updatedCache
+
+    # Accept tokens until mismatch or low confidence
+    acceptedCount := 0
+    for i := 0; i < len(draftTokens); i = i + 1 {
+      # Check if draft token matches target distribution
+      # Simplified: just accept all for now
+      tokenText := decodeFunc(draftTokens[i])
+      generatedText = generatedText + tokenText
+      generatedTokens = append(generatedTokens, draftTokens[i])
+      acceptedCount = acceptedCount + 1
+      ctx.tokenCount = ctx.tokenCount + 1
+
+      # Check stop conditions
+      (shouldStop, reason) := checkStopConditions(ctx, draftTokens[i], generatedText)
+      if shouldStop {
+        ctx.stopped = true
+        ctx.stopReason = reason
+        break
+      }
+    }
+
+    if ctx.stopped {
+      break
+    }
+  }
+
+  elapsed := getCurrentTime() - ctx.startTime
+  tokensPerSec := toFloat(ctx.tokenCount) / elapsed
+
+  return GenerationResult{
+    tokens: generatedTokens,
+    text: generatedText,
+    stopReason: ctx.stopReason,
+    tokensGenerated: ctx.tokenCount,
+    timeElapsed: elapsed,
+    tokensPerSecond: tokensPerSec
+  }
+}
+
+# =============================================================================
+# Beam Search
+# =============================================================================
+
+type BeamSearchConfig struct {
+  beamSize int            # Number of beams to maintain
+  lengthPenalty float     # Penalty for sequence length
+  diversityPenalty float  # Penalty for similar beams
+}
+
+type Beam struct {
+  tokens []int
+  score float
+  prob float
+}
+
+func generateBeamSearch(
+  ctx GenerationContext,
+  promptTokens []int,
+  forwardFunc func([]int, KVCache) (Tensor, KVCache),
+  decodeFunc func(int) string,
+  beamConfig BeamSearchConfig
+) GenerationResult {
+  # Beam search: maintain top K hypotheses
+  # More expensive but higher quality than sampling
+
+  # Initialize beams
+  beams := []Beam{}
+  initialBeam := Beam{
+    tokens: promptTokens,
+    score: 0.0,
+    prob: 1.0
+  }
+  beams = append(beams, initialBeam)
+
+  # Beam search loop
+  for step := 0; step < ctx.config.maxTokens; step = step + 1 {
+    candidates := []Beam{}
+
+    # Expand each beam
+    for b := 0; b < len(beams); b = b + 1 {
+      beam := beams[b]
+
+      # Forward pass
+      (logits, updatedCache) := forwardFunc(beam.tokens, ctx.cache)
+
+      # Get top K tokens
+      probs := softmax(logits)
+      topTokens := getTopKTokens(probs, beamConfig.beamSize)
+
+      # Create candidate beams
+      for t := 0; t < len(topTokens); t = t + 1 {
+        tokenId := topTokens[t].tokenId
+        tokenProb := topTokens[t].prob
+
+        newTokens := beam.tokens
+        newTokens = append(newTokens, tokenId)
+
+        candidate := Beam{
+          tokens: newTokens,
+          score: beam.score + log(tokenProb),
+          prob: beam.prob * tokenProb
+        }
+
+        candidates = append(candidates, candidate)
+      }
+    }
+
+    # Select top beamSize candidates
+    beams = selectTopBeams(candidates, beamConfig.beamSize)
+
+    # Check if all beams ended
+    allEnded := true
+    for b := 0; b < len(beams); b = b + 1 {
+      lastToken := beams[b].tokens[len(beams[b].tokens) - 1]
+      isStopToken := false
+      for s := 0; s < len(ctx.config.stopTokens); s = s + 1 {
+        if lastToken == ctx.config.stopTokens[s] {
+          isStopToken = true
+          break
+        }
+      }
+      if not isStopToken {
+        allEnded = false
+        break
+      }
+    }
+
+    if allEnded {
+      break
+    }
+  }
+
+  # Return best beam
+  bestBeam := beams[0]
+  generatedText := ""
+  for i := len(promptTokens); i < len(bestBeam.tokens); i = i + 1 {
+    generatedText = generatedText + decodeFunc(bestBeam.tokens[i])
+  }
+
+  elapsed := getCurrentTime() - ctx.startTime
+
+  return GenerationResult{
+    tokens: bestBeam.tokens,
+    text: generatedText,
+    stopReason: "beam_search_complete",
+    tokensGenerated: len(bestBeam.tokens) - len(promptTokens),
+    timeElapsed: elapsed,
+    tokensPerSecond: toFloat(len(bestBeam.tokens)) / elapsed
+  }
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+func getCurrentTime() float {
+  # Placeholder - would return actual time in seconds
+  return 0.0
+}
+
+func contains(s string, substr string) bool {
+  # Placeholder - would do actual string search
+  return false
+}
+
+func toFloat(n int) float {
+  # Type conversion
+  return 0.0
+}
+
+func log(x float) float {
+  # Natural logarithm
+  return 0.0
+}
+
+func getTopKTokens(probs Tensor, k int) []TokenScore {
+  # Get top K tokens by probability
+
+  scores := []TokenScore{}
+  for i := 0; i < len(probs.data); i = i + 1 {
+    scores = append(scores, TokenScore{
+      tokenId: i,
+      score: probs.data[i],
+      prob: probs.data[i]
+    })
+  }
+
+  # Sort descending
+  scores = sortTokenScores(scores)
+
+  # Take top K
+  topK := []TokenScore{}
+  for i := 0; i < k and i < len(scores); i = i + 1 {
+    topK = append(topK, scores[i])
+  }
+
+  return topK
+}
+
+func selectTopBeams(beams []Beam, k int) []Beam {
+  # Sort beams by score and take top K
+  # Simple bubble sort for now
+
+  n := len(beams)
+  for i := 0; i < n - 1; i = i + 1 {
+    for j := 0; j < n - i - 1; j = j + 1 {
+      if beams[j].score < beams[j + 1].score {
+        temp := beams[j]
+        beams[j] = beams[j + 1]
+        beams[j + 1] = temp
+      }
+    }
+  }
+
+  # Take top K
+  topK := []Beam{}
+  for i := 0; i < k and i < len(beams); i = i + 1 {
+    topK = append(topK, beams[i])
+  }
+
+  return topK
+}
+
+# =============================================================================
+# Generation Statistics
+# =============================================================================
+
+func printGenerationStats(result GenerationResult) {
+  print("\nGeneration Statistics:")
+  print("  Tokens generated:", result.tokensGenerated)
+  print("  Time elapsed:", result.timeElapsed, "seconds")
+  print("  Tokens/second:", result.tokensPerSecond)
+  print("  Stop reason:", result.stopReason)
+  print("  Text length:", len(result.text), "characters")
+}
+
+func calculateEfficiency(result GenerationResult, modelSize int) float {
+  # Calculate efficiency metric (tokens/sec normalized by model size)
+  if modelSize <= 0 {
+    return 0.0
+  }
+
+  tokensPerSecPerBillion := result.tokensPerSecond / (toFloat(modelSize) / 1000000000.0)
+  return tokensPerSecPerBillion
+}

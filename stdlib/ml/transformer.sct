@@ -1,0 +1,444 @@
+# Scatter ML Transformer Library
+# Transformer operations for LLM inference
+
+# Import tensor types
+import ml.tensor
+
+# =============================================================================
+# Result Types (to replace tuple returns)
+# =============================================================================
+
+# Result struct for applyRoPE function
+type RoPEResult struct {
+  q Tensor
+  k Tensor
+}
+
+# =============================================================================
+# Normalization
+# =============================================================================
+
+# RMS Normalization (used in Llama, Mistral, etc.)
+func rmsnorm(x Tensor, weight Tensor, eps float) Tensor {
+  # RMSNorm(x) = x / sqrt(mean(x^2) + eps) * weight
+  result := zeros(x.shape.dims)
+
+  # Calculate RMS
+  sumSquares := 0.0
+  i := 0
+  while i < x.shape.size {
+    val := x.data[i]
+    sumSquares = sumSquares + (val * val)
+    i = i + 1
+  }
+
+  mean := sumSquares / toFloat(x.shape.size)
+  rms := sqrt(mean + eps)
+
+  # Normalize and scale
+  i = 0
+  while i < x.shape.size {
+    normalized := x.data[i] / rms
+    result.data[i] = normalized * weight.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+# Layer Normalization (used in GPT, BERT)
+func layernorm(x Tensor, weight Tensor, bias Tensor, eps float) Tensor {
+  result := zeros(x.shape.dims)
+
+  # Calculate mean
+  total := 0.0
+  i := 0
+  while i < x.shape.size {
+    total = total + x.data[i]
+    i = i + 1
+  }
+  mean := total / toFloat(x.shape.size)
+
+  # Calculate variance
+  variance := 0.0
+  i = 0
+  while i < x.shape.size {
+    diff := x.data[i] - mean
+    variance = variance + (diff * diff)
+    i = i + 1
+  }
+  variance = variance / toFloat(x.shape.size)
+  stddev := sqrt(variance + eps)
+
+  # Normalize, scale, and shift
+  i = 0
+  while i < x.shape.size {
+    normalized := (x.data[i] - mean) / stddev
+    result.data[i] = normalized * weight.data[i] + bias.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Position Embeddings
+# =============================================================================
+
+# Rotary Position Embeddings (RoPE) - used in Llama, GPT-NeoX
+# Note: Returns RoPEResult struct instead of tuple (Tensor, Tensor)
+func applyRoPE(q Tensor, k Tensor, seqPos int, headDim int, freqBase float) RoPEResult {
+  # Apply rotary embeddings to Q and K tensors
+  # q, k: [seqLen, nHeads, headDim]
+
+  qResult := clone(q)
+  kResult := clone(k)
+
+  seqLen := q.shape.dims[0]
+  nHeads := q.shape.dims[1]
+
+  # Apply rotation to each position and head
+  pos := 0
+  while pos < seqLen {
+    head := 0
+    while head < nHeads {
+      # Process pairs of dimensions
+      i := 0
+      while i < headDim / 2 {
+        # Calculate frequency for this dimension pair
+        dimIdx := toFloat(2 * i)
+        freq := 1.0 / pow(freqBase, dimIdx / toFloat(headDim))
+        angle := toFloat(pos + seqPos) * freq
+
+        cosVal := cos(angle)
+        sinVal := sin(angle)
+
+        # Indices for this head's dimension pair
+        baseIdx := pos * nHeads * headDim + head * headDim
+        idx0 := baseIdx + 2 * i
+        idx1 := baseIdx + 2 * i + 1
+
+        # Rotate Q
+        q0 := qResult.data[idx0]
+        q1 := qResult.data[idx1]
+        qResult.data[idx0] = q0 * cosVal - q1 * sinVal
+        qResult.data[idx1] = q0 * sinVal + q1 * cosVal
+
+        # Rotate K
+        k0 := kResult.data[idx0]
+        k1 := kResult.data[idx1]
+        kResult.data[idx0] = k0 * cosVal - k1 * sinVal
+        kResult.data[idx1] = k0 * sinVal + k1 * cosVal
+        i = i + 1
+      }
+      head = head + 1
+    }
+    pos = pos + 1
+  }
+
+  return RoPEResult{q: qResult, k: kResult}
+}
+
+# Sinusoidal Position Embeddings (used in original Transformer)
+func sinusoidalPE(seqLen int, embedDim int) Tensor {
+  result := zeros([]int{seqLen, embedDim})
+
+  pos := 0
+  while pos < seqLen {
+    i := 0
+    while i < embedDim {
+      angle := toFloat(pos) / pow(10000.0, toFloat(2 * i) / toFloat(embedDim))
+
+      if i % 2 == 0 {
+        result.data[pos * embedDim + i] = sin(angle)
+      } else {
+        result.data[pos * embedDim + i] = cos(angle)
+      }
+      i = i + 1
+    }
+    pos = pos + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Attention Operations
+# =============================================================================
+
+# Scaled dot-product attention
+func scaledDotProductAttention(q Tensor, k Tensor, v Tensor, scale float) Tensor {
+  # Q: [seqLen_q, dim], K: [seqLen_k, dim], V: [seqLen_k, dim_v]
+  # Returns: [seqLen_q, dim_v]
+
+  seqLenQ := q.shape.dims[0]
+  seqLenK := k.shape.dims[0]
+  dimV := v.shape.dims[1]
+
+  # Q @ K^T
+  kTranspose := transpose(k)
+  scores := matmul(q, kTranspose)  # [seqLen_q, seqLen_k]
+
+  # Scale
+  scores = scale(scores, scale)
+
+  # Softmax over keys dimension
+  scores = softmax(scores)
+
+  # Scores @ V
+  output := matmul(scores, v)  # [seqLen_q, dim_v]
+
+  return output
+}
+
+# Multi-head attention (simplified)
+func multiHeadAttention(q Tensor, k Tensor, v Tensor, nHeads int) Tensor {
+  # For now, simplified version without actual head splitting
+  # Real implementation would split into heads and concatenate results
+
+  dim := q.shape.dims[1]
+  headDim := dim / nHeads
+  scale := 1.0 / sqrt(toFloat(headDim))
+
+  return scaledDotProductAttention(q, k, v, scale)
+}
+
+# =============================================================================
+# Feed-Forward Network
+# =============================================================================
+
+# SwiGLU activation (used in Llama)
+func swiglu(gate Tensor, up Tensor) Tensor {
+  # SwiGLU(x, W, V) = Swish(xW) ⊙ (xV)
+  # gate = xW, up = xV
+
+  result := zeros(gate.shape.dims)
+
+  i := 0
+  while i < gate.shape.size {
+    # Swish(gate[i]) = gate[i] * sigmoid(gate[i])
+    sigmoid := 1.0 / (1.0 + exp(-gate.data[i]))
+    swish := gate.data[i] * sigmoid
+    result.data[i] = swish * up.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+# Standard FFN with GELU (used in GPT)
+func ffnGELU(x Tensor, w1 Tensor, w2 Tensor) Tensor {
+  # FFN(x) = GELU(x @ W1) @ W2
+
+  hidden := matmul(x, w1)
+  hidden = gelu(hidden)
+  output := matmul(hidden, w2)
+
+  return output
+}
+
+# =============================================================================
+# Transformer Layer Types
+# =============================================================================
+
+type AttentionWeights struct {
+  wq Tensor  # Query projection
+  wk Tensor  # Key projection
+  wv Tensor  # Value projection
+  wo Tensor  # Output projection
+}
+
+type FFNWeights struct {
+  wGate Tensor  # Gate projection (for SwiGLU)
+  wUp Tensor    # Up projection
+  wDown Tensor  # Down projection
+}
+
+type TransformerLayer struct {
+  attnNorm Tensor       # Pre-attention normalization
+  attn AttentionWeights # Attention weights
+  ffnNorm Tensor        # Pre-FFN normalization
+  ffn FFNWeights        # FFN weights
+}
+
+type TransformerConfig struct {
+  nLayers int
+  nHeads int
+  nHeadKV int  # For Grouped Query Attention
+  embedDim int
+  ffnDim int
+  vocabSize int
+  maxSeqLen int
+  normEps float
+  ropeFreqBase float
+}
+
+# =============================================================================
+# Forward Pass
+# =============================================================================
+
+# Single transformer layer forward pass (Llama-style)
+func forwardTransformerLayer(
+  x Tensor,
+  layer TransformerLayer,
+  seqPos int,
+  config TransformerConfig
+) Tensor {
+  # Input: x [seqLen, embedDim]
+
+  # 1. Pre-attention normalization
+  xNorm := rmsnorm(x, layer.attnNorm, config.normEps)
+
+  # 2. Q, K, V projections
+  q := matmul(xNorm, layer.attn.wq)
+  k := matmul(xNorm, layer.attn.wk)
+  v := matmul(xNorm, layer.attn.wv)
+
+  # 3. Apply RoPE
+  headDim := config.embedDim / config.nHeads
+  ropeResult := applyRoPE(q, k, seqPos, headDim, config.ropeFreqBase)
+  q = ropeResult.q
+  k = ropeResult.k
+
+  # 4. Attention
+  attnOut := multiHeadAttention(q, k, v, config.nHeads)
+
+  # 5. Output projection
+  attnOut = matmul(attnOut, layer.attn.wo)
+
+  # 6. Residual connection
+  x = add(x, attnOut)
+
+  # 7. Pre-FFN normalization
+  xNorm = rmsnorm(x, layer.ffnNorm, config.normEps)
+
+  # 8. FFN with SwiGLU
+  gate := matmul(xNorm, layer.ffn.wGate)
+  up := matmul(xNorm, layer.ffn.wUp)
+  ffnHidden := swiglu(gate, up)
+  ffnOut := matmul(ffnHidden, layer.ffn.wDown)
+
+  # 9. Residual connection
+  x = add(x, ffnOut)
+
+  return x
+}
+
+# =============================================================================
+# Helper Functions (will use math bridge)
+# =============================================================================
+
+func sqrt(x float) float {
+  # Newton-Raphson method for square root
+  if x <= 0.0 {
+    return 0.0
+  }
+  guess := x / 2.0
+  i := 0
+  while i < 20 {
+    newGuess := (guess + x / guess) / 2.0
+    if newGuess == guess {
+      return newGuess
+    }
+    guess = newGuess
+    i = i + 1
+  }
+  return guess
+}
+
+func pow(base float, exponent float) float {
+  # For integer exponents, use repeated multiplication
+  # For fractional exponents, use exp(exp * ln(base))
+  if base == 0.0 {
+    return 0.0
+  }
+  # Simple implementation for common cases
+  if exponent == 0.0 {
+    return 1.0
+  }
+  if exponent == 1.0 {
+    return base
+  }
+  if exponent == 2.0 {
+    return base * base
+  }
+  # For other cases, approximate using Taylor series
+  # pow(a, b) = exp(b * ln(a))
+  return exp(exponent * log(base))
+}
+
+func exp(x float) float {
+  # Taylor series
+  result := 1.0
+  term := 1.0
+  i := 1
+  while i < 30 {
+    term = term * x / toFloat(i)
+    result = result + term
+    if term < 1e-10 && term > -1e-10 {
+      break
+    }
+    i = i + 1
+  }
+  return result
+}
+
+func log(x float) float {
+  # Natural logarithm using series
+  if x <= 0.0 {
+    return -1e308
+  }
+  z := (x - 1.0) / (x + 1.0)
+  z2 := z * z
+  result := 0.0
+  term := z
+  i := 0
+  while i < 100 {
+    result = result + term / toFloat(2 * i + 1)
+    term = term * z2
+    if term < 1e-10 && term > -1e-10 {
+      break
+    }
+    i = i + 1
+  }
+  return 2.0 * result
+}
+
+func sin(x float) float {
+  # Taylor series for sine
+  # Normalize to [-2π, 2π]
+  TAU := 6.283185307179586
+  x = x - toFloat(floatToInt(x / TAU)) * TAU
+
+  result := 0.0
+  term := x
+  x2 := x * x
+  i := 0
+  while i < 20 {
+    result = result + term
+    term = -term * x2 / (toFloat(2*i + 2) * toFloat(2*i + 3))
+    if term < 1e-10 && term > -1e-10 {
+      break
+    }
+    i = i + 1
+  }
+  return result
+}
+
+func cos(x float) float {
+  # cos(x) = sin(x + π/2)
+  PI := 3.141592653589793
+  return sin(x + PI / 2.0)
+}
+
+@bridge("intToFloat")
+func toFloat(n int) float {
+  # Bridge to Nim: float(n)
+  return 0.0
+}
+
+@bridge("floatToInt")
+func floatToInt(f float) int {
+  # Bridge to Nim: int(f)
+  return 0
+}

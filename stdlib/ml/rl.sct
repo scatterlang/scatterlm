@@ -1,0 +1,795 @@
+# Scatter Reinforcement Learning Library
+# Distributed RL algorithms and environments for edge/cloud deployment
+
+# import ml.tensor
+# import ml.nn
+# import core.types
+# import core.math
+
+# =============================================================================
+# Core RL Types
+# =============================================================================
+
+# State representation in RL environment
+type State struct {
+  observation Tensor
+  info map
+}
+
+# Action (discrete or continuous)
+type Action struct {
+  discrete int        # For discrete action spaces
+  continuous Tensor   # For continuous action spaces
+  isDiscrete bool
+}
+
+# Reward signal
+type Reward struct {
+  value float
+  done bool           # Episode termination flag
+  truncated bool      # Episode truncation (timeout)
+}
+
+# Experience tuple for replay buffer
+type Experience struct {
+  state State
+  action Action
+  reward float
+  nextState State
+  done bool
+}
+
+# Trajectory (sequence of experiences)
+type Trajectory struct {
+  states []State
+  actions []Action
+  rewards []float
+  dones []bool
+  length int
+}
+
+# =============================================================================
+# Result Types for Tuple Returns
+# =============================================================================
+
+# Result type for resetEnv (tuple returns not supported)
+type ResetEnvResult struct {
+  env Environment
+  state State
+}
+
+# Result type for stepEnv (tuple returns not supported)
+type StepEnvResult struct {
+  env Environment
+  state State
+  reward Reward
+}
+
+# Result type for DQN action selection
+type DQNSelectActionResult struct {
+  agent DQNAgent
+  action Action
+}
+
+# Result type for PPO action selection
+type PPOSelectActionResult struct {
+  agent PPOAgent
+  action Action
+}
+
+# Result type for training functions (tuple returns not supported)
+type TrainDQNResult struct {
+  agent DQNAgent
+  episodeRewards []float
+}
+
+type TrainPPOResult struct {
+  agent PPOAgent
+  episodeRewards []float
+}
+
+# =============================================================================
+# Environment Interface
+# =============================================================================
+
+type Environment struct {
+  name string
+  stateShape []int
+  actionSpace ActionSpace
+  currentState State
+  episodeStep int
+  episodeReward float
+}
+
+type ActionSpace struct {
+  isDiscrete bool
+  numActions int      # For discrete
+  actionDims []int    # For continuous
+  low Tensor          # Action bounds (continuous)
+  high Tensor
+}
+
+# Create discrete action space
+func discreteActionSpace(numActions int) ActionSpace {
+  return ActionSpace{
+    isDiscrete: true,
+    numActions: numActions,
+    actionDims: []int{numActions},
+    low: zeros([]int{1}),
+    high: zeros([]int{1})
+  }
+}
+
+# Create continuous action space
+func continuousActionSpace(dims []int, low float, high float) ActionSpace {
+  return ActionSpace{
+    isDiscrete: false,
+    numActions: 0,
+    actionDims: dims,
+    low: full(dims, low),
+    high: full(dims, high)
+  }
+}
+
+# Reset environment to initial state
+func resetEnv(env Environment) ResetEnvResult {
+  env.episodeStep = 0
+  env.episodeReward = 0.0
+
+  # Generate initial state (environment-specific)
+  initialState := State{
+    observation: zeros(env.stateShape),
+    info: emptyMap()
+  }
+
+  env.currentState = initialState
+  return ResetEnvResult{env: env, state: initialState}
+}
+
+# Step environment with action
+func stepEnv(env Environment, action Action) StepEnvResult {
+  env.episodeStep = env.episodeStep + 1
+
+  # Compute next state and reward (environment-specific)
+  # This would be implemented by specific environments
+
+  nextState := State{
+    observation: zeros(env.stateShape),
+    info: emptyMap()
+  }
+
+  reward := Reward{
+    value: 0.0,
+    done: false,
+    truncated: false
+  }
+
+  env.currentState = nextState
+  env.episodeReward = env.episodeReward + reward.value
+
+  return StepEnvResult{env: env, state: nextState, reward: reward}
+}
+
+# =============================================================================
+# Classic Control Environments
+# =============================================================================
+
+# CartPole environment
+func cartPoleEnv() Environment {
+  return Environment{
+    name: "CartPole-v1",
+    stateShape: []int{4},  # [position, velocity, angle, angular_velocity]
+    actionSpace: discreteActionSpace(2),  # Left or Right
+    currentState: State{observation: zeros([]int{4}), info: map{}},
+    episodeStep: 0,
+    episodeReward: 0.0
+  }
+}
+
+# MountainCar environment
+func mountainCarEnv() Environment {
+  return Environment{
+    name: "MountainCar-v0",
+    stateShape: []int{2},  # [position, velocity]
+    actionSpace: discreteActionSpace(3),  # Left, None, Right
+    currentState: State{observation: zeros([]int{2}), info: map{}},
+    episodeStep: 0,
+    episodeReward: 0.0
+  }
+}
+
+# Pendulum environment (continuous control)
+func pendulumEnv() Environment {
+  return Environment{
+    name: "Pendulum-v1",
+    stateShape: []int{3},  # [cos(theta), sin(theta), angular_velocity]
+    actionSpace: continuousActionSpace([]int{1}, -2.0, 2.0),
+    currentState: State{observation: zeros([]int{3}), info: map{}},
+    episodeStep: 0,
+    episodeReward: 0.0
+  }
+}
+
+# =============================================================================
+# Replay Buffer
+# =============================================================================
+
+type ReplayBuffer struct {
+  capacity int
+  size int
+  position int
+  states []Tensor
+  actions []Action
+  rewards []float
+  nextStates []Tensor
+  dones []bool
+}
+
+# Create replay buffer
+func replayBuffer(capacity int, stateShape []int) ReplayBuffer {
+  return ReplayBuffer{
+    capacity: capacity,
+    size: 0,
+    position: 0,
+    states: []Tensor{},
+    actions: []Action{},
+    rewards: []float{},
+    nextStates: []Tensor{},
+    dones: []bool{}
+  }
+}
+
+# Add experience to buffer
+func bufferAdd(buffer ReplayBuffer, exp Experience) ReplayBuffer {
+  if buffer.size < buffer.capacity {
+    # Buffer not full yet
+    buffer.states = append(buffer.states, exp.state.observation)
+    buffer.actions = append(buffer.actions, exp.action)
+    buffer.rewards = append(buffer.rewards, exp.reward)
+    buffer.nextStates = append(buffer.nextStates, exp.nextState.observation)
+    buffer.dones = append(buffer.dones, exp.done)
+    buffer.size = buffer.size + 1
+  } else {
+    # Circular buffer overwrite
+    buffer.states[buffer.position] = exp.state.observation
+    buffer.actions[buffer.position] = exp.action
+    buffer.rewards[buffer.position] = exp.reward
+    buffer.nextStates[buffer.position] = exp.nextState.observation
+    buffer.dones[buffer.position] = exp.done
+  }
+
+  buffer.position = (buffer.position + 1) % buffer.capacity
+  return buffer
+}
+
+# Sample batch from buffer
+func bufferSample(buffer ReplayBuffer, batchSize int) []Experience {
+  experiences := []Experience{}
+
+  # Random sampling (simplified - should use proper random sampling)
+  for i := 0; i < batchSize; i++ {
+    idx := i % buffer.size
+
+    exp := Experience{
+      state: State{observation: buffer.states[idx], info: map{}},
+      action: buffer.actions[idx],
+      reward: buffer.rewards[idx],
+      nextState: State{observation: buffer.nextStates[idx], info: map{}},
+      done: buffer.dones[idx]
+    }
+
+    experiences = append(experiences, exp)
+  }
+
+  return experiences
+}
+
+# =============================================================================
+# Policy and Value Networks
+# =============================================================================
+
+# Policy network (actor) - outputs action probabilities
+type PolicyNetwork struct {
+  model Sequential
+  stateShape []int
+  numActions int
+}
+
+func policyNetwork(stateSize int, numActions int) PolicyNetwork {
+  model := sequential()
+  model = addLayer(model, dense(stateSize, 128, "relu"))
+  model = addLayer(model, dense(128, 128, "relu"))
+  model = addLayer(model, dense(128, numActions, "softmax"))
+
+  return PolicyNetwork{
+    model: model,
+    stateShape: []int{stateSize},
+    numActions: numActions
+  }
+}
+
+# Value network (critic) - outputs state value
+type ValueNetwork struct {
+  model Sequential
+  stateShape []int
+}
+
+func valueNetwork(stateSize int) ValueNetwork {
+  model := sequential()
+  model = addLayer(model, dense(stateSize, 128, "relu"))
+  model = addLayer(model, dense(128, 128, "relu"))
+  model = addLayer(model, dense(128, 1, "linear"))
+
+  return ValueNetwork{
+    model: model,
+    stateShape: []int{stateSize}
+  }
+}
+
+# Q-Network (for DQN) - outputs Q-values for all actions
+type QNetwork struct {
+  model Sequential
+  stateShape []int
+  numActions int
+}
+
+func qNetwork(stateSize int, numActions int) QNetwork {
+  model := sequential()
+  model = addLayer(model, dense(stateSize, 128, "relu"))
+  model = addLayer(model, dense(128, 128, "relu"))
+  model = addLayer(model, dense(128, numActions, "linear"))
+
+  return QNetwork{
+    model: model,
+    stateShape: []int{stateSize},
+    numActions: numActions
+  }
+}
+
+# =============================================================================
+# DQN Agent (Deep Q-Network)
+# =============================================================================
+
+type DQNAgent struct {
+  qNetwork QNetwork
+  targetNetwork QNetwork
+  replayBuffer ReplayBuffer
+  epsilon float           # Exploration rate
+  epsilonMin float
+  epsilonDecay float
+  gamma float            # Discount factor
+  learningRate float
+  batchSize int
+  targetUpdateFreq int
+  trainingSteps int
+}
+
+func dqnAgent(stateSize int, numActions int, bufferSize int) DQNAgent {
+  qNet := qNetwork(stateSize, numActions)
+  targetNet := qNetwork(stateSize, numActions)
+
+  return DQNAgent{
+    qNetwork: qNet,
+    targetNetwork: targetNet,
+    replayBuffer: replayBuffer(bufferSize, []int{stateSize}),
+    epsilon: 1.0,
+    epsilonMin: 0.01,
+    epsilonDecay: 0.995,
+    gamma: 0.99,
+    learningRate: 0.001,
+    batchSize: 64,
+    targetUpdateFreq: 100,
+    trainingSteps: 0
+  }
+}
+
+# Select action using epsilon-greedy policy
+func dqnSelectAction(agent DQNAgent, state State) DQNSelectActionResult {
+  # Epsilon-greedy exploration
+  if randomUniform() < agent.epsilon {
+    # Random action
+    actionIdx := randomInt(agent.qNetwork.numActions)
+    return DQNSelectActionResult{agent: agent, action: Action{discrete: actionIdx, continuous: zeros([]int{1}), isDiscrete: true}}
+  } else {
+    # Greedy action (max Q-value)
+    qValues := predict(agent.qNetwork.model, state.observation)
+    actionIdx := argmax(qValues)
+    return DQNSelectActionResult{agent: agent, action: Action{discrete: actionIdx, continuous: zeros([]int{1}), isDiscrete: true}}
+  }
+}
+
+# Train DQN on batch
+@scopes:distributed
+func dqnTrain(agent DQNAgent) DQNAgent {
+  if agent.replayBuffer.size < agent.batchSize {
+    # Not enough samples yet
+    return agent
+  }
+
+  # Sample batch
+  batch := bufferSample(agent.replayBuffer, agent.batchSize)
+
+  # Compute target Q-values
+  # Q_target = reward + gamma * max(Q_target(next_state))
+
+  # Train Q-network to minimize: (Q(s,a) - Q_target)²
+  # This is simplified - full implementation would do proper gradient descent
+
+  agent.trainingSteps = agent.trainingSteps + 1
+
+  # Update target network periodically
+  if agent.trainingSteps % agent.targetUpdateFreq == 0 {
+    agent.targetNetwork = agent.qNetwork
+  }
+
+  # Decay epsilon
+  if agent.epsilon > agent.epsilonMin {
+    agent.epsilon = agent.epsilon * agent.epsilonDecay
+  }
+
+  return agent
+}
+
+# =============================================================================
+# PPO Agent (Proximal Policy Optimization)
+# =============================================================================
+
+type PPOAgent struct {
+  policyNet PolicyNetwork
+  valueNet ValueNetwork
+  gamma float              # Discount factor
+  gae_lambda float         # GAE parameter
+  clip_epsilon float       # PPO clipping parameter
+  learningRate float
+  ppoEpochs int           # Training epochs per update
+  batchSize int
+  trajectories []Trajectory
+}
+
+func ppoAgent(stateSize int, numActions int) PPOAgent {
+  return PPOAgent{
+    policyNet: policyNetwork(stateSize, numActions),
+    valueNet: valueNetwork(stateSize),
+    gamma: 0.99,
+    gae_lambda: 0.95,
+    clip_epsilon: 0.2,
+    learningRate: 0.0003,
+    ppoEpochs: 4,
+    batchSize: 64,
+    trajectories: []Trajectory{}
+  }
+}
+
+# Select action from policy
+func ppoSelectAction(agent PPOAgent, state State) PPOSelectActionResult {
+  # Get action probabilities from policy network
+  actionProbs := predict(agent.policyNet.model, state.observation)
+
+  # Sample action from distribution
+  actionIdx := sampleCategorical(actionProbs)
+
+  return PPOSelectActionResult{agent: agent, action: Action{discrete: actionIdx, continuous: zeros([]int{1}), isDiscrete: true}}
+}
+
+# Add trajectory to buffer
+func ppoAddTrajectory(agent PPOAgent, traj Trajectory) PPOAgent {
+  agent.trajectories = append(agent.trajectories, traj)
+  return agent
+}
+
+# Compute Generalized Advantage Estimation (GAE)
+func computeGAE(agent PPOAgent, traj Trajectory) Tensor {
+  advantages := zeros([]int{traj.length})
+
+  lastGAE := 0.0
+
+  # Compute advantages backward (using while loop)
+  t := traj.length - 1
+  while t >= 0 {
+    # Get value estimates
+    value := predict(agent.valueNet.model, traj.states[t].observation)
+
+    nextValue := 0.0
+    if t < traj.length - 1 {
+      nextValueTensor := predict(agent.valueNet.model, traj.states[t + 1].observation)
+      nextValue = nextValueTensor.data[0]
+    }
+
+    # TD error: δ = r + γV(s') - V(s)
+    delta := traj.rewards[t] + agent.gamma * nextValue - value.data[0]
+
+    # GAE: A_t = δ_t + γλ A_{t+1}
+    if traj.dones[t] {
+      lastGAE = delta
+    } else {
+      lastGAE = delta + agent.gamma * agent.gae_lambda * lastGAE
+    }
+
+    advantages.data[t] = lastGAE
+    t = t - 1
+  }
+
+  return advantages
+}
+
+# Train PPO
+@scopes:distributed
+func ppoTrain(agent PPOAgent) PPOAgent {
+  if len(agent.trajectories) == 0 {
+    return agent
+  }
+
+  # Compute advantages for all trajectories
+  allAdvantages := []Tensor{}
+  for i := 0; i < len(agent.trajectories); i++ {
+    advantages := computeGAE(agent, agent.trajectories[i])
+    allAdvantages = append(allAdvantages, advantages)
+  }
+
+  # Multiple epochs of training
+  for epoch := 0; epoch < agent.ppoEpochs; epoch++ {
+    # Sample mini-batches and update
+    # This is simplified - full implementation would do proper PPO update
+    # with clipped surrogate objective
+  }
+
+  # Clear trajectories
+  agent.trajectories = []Trajectory{}
+
+  return agent
+}
+
+# =============================================================================
+# A3C Agent (Asynchronous Advantage Actor-Critic)
+# =============================================================================
+
+type A3CAgent struct {
+  policyNet PolicyNetwork
+  valueNet ValueNetwork
+  sharedPolicy PolicyNetwork    # Shared across workers
+  sharedValue ValueNetwork      # Shared across workers
+  gamma float
+  entropy_coef float
+  value_coef float
+  learningRate float
+  workerId int
+}
+
+func a3cAgent(stateSize int, numActions int, workerId int) A3CAgent {
+  return A3CAgent{
+    policyNet: policyNetwork(stateSize, numActions),
+    valueNet: valueNetwork(stateSize),
+    sharedPolicy: policyNetwork(stateSize, numActions),
+    sharedValue: valueNetwork(stateSize),
+    gamma: 0.99,
+    entropy_coef: 0.01,
+    value_coef: 0.5,
+    learningRate: 0.0001,
+    workerId: workerId
+  }
+}
+
+# A3C worker training (distributed across edge nodes)
+@scopes:edge
+@parallel
+func a3cWorkerTrain(agent A3CAgent, env Environment, numSteps int) A3CAgent {
+  # Each worker runs environment and computes gradients
+  # Gradients are applied to shared parameters asynchronously
+
+  resetResult := resetEnv(env)
+  env = resetResult.env
+  state := resetResult.state
+
+  for step := 0; step < numSteps; step++ {
+    # Select action (simplified - would use A3C-specific action selection)
+    action := Action{discrete: 0, continuous: zeros([]int{1}), isDiscrete: true}
+
+    # Step environment
+    stepResult := stepEnv(env, action)
+    env = stepResult.env
+    nextState := stepResult.state
+    reward := stepResult.reward
+
+    # Compute advantages and train
+    # This would update shared parameters
+
+    state = nextState
+
+    if reward.done {
+      resetResult = resetEnv(env)
+      env = resetResult.env
+      state = resetResult.state
+    }
+  }
+
+  return agent
+}
+
+# =============================================================================
+# Training Utilities
+# =============================================================================
+
+# Collect trajectory by running policy in environment
+func collectTrajectory(env Environment, maxSteps int) Trajectory {
+  traj := Trajectory{
+    states: []State{},
+    actions: []Action{},
+    rewards: []float{},
+    dones: []bool{},
+    length: 0
+  }
+
+  resetResult := resetEnv(env)
+  env = resetResult.env
+  state := resetResult.state
+
+  for step := 0; step < maxSteps; step++ {
+    # Select action (agent-specific)
+    action := Action{discrete: 0, continuous: zeros([]int{1}), isDiscrete: true}
+
+    # Step environment
+    stepResult := stepEnv(env, action)
+    env = stepResult.env
+    nextState := stepResult.state
+    reward := stepResult.reward
+
+    # Store experience
+    traj.states = append(traj.states, state)
+    traj.actions = append(traj.actions, action)
+    traj.rewards = append(traj.rewards, reward.value)
+    traj.dones = append(traj.dones, reward.done)
+    traj.length = traj.length + 1
+
+    state = nextState
+
+    if reward.done {
+      break
+    }
+  }
+
+  return traj
+}
+
+# Evaluate policy
+func evaluatePolicy(env Environment, numEpisodes int) float {
+  totalReward := 0.0
+
+  for episode := 0; episode < numEpisodes; episode++ {
+    resetResult := resetEnv(env)
+    env = resetResult.env
+    state := resetResult.state
+    episodeReward := 0.0
+    done := false
+
+    while !done {
+      # Select action (deterministic)
+      action := Action{discrete: 0, continuous: zeros([]int{1}), isDiscrete: true}
+
+      stepResult := stepEnv(env, action)
+      env = stepResult.env
+      nextState := stepResult.state
+      reward := stepResult.reward
+      episodeReward = episodeReward + reward.value
+      done = reward.done
+      state = nextState
+    }
+
+    totalReward = totalReward + episodeReward
+  }
+
+  return totalReward / toFloat(numEpisodes)
+}
+
+# =============================================================================
+# Distributed RL Training
+# =============================================================================
+
+# Train DQN agent distributedly
+@scopes:distributed
+func trainDQN(agent DQNAgent, env Environment, numEpisodes int) TrainDQNResult {
+  episodeRewards := []float{}
+
+  for episode := 0; episode < numEpisodes; episode++ {
+    resetResult := resetEnv(env)
+    env = resetResult.env
+    state := resetResult.state
+    episodeReward := 0.0
+    done := false
+
+    while !done {
+      # Select action
+      selectResult := dqnSelectAction(agent, state)
+      agent = selectResult.agent
+      action := selectResult.action
+
+      # Step environment
+      stepResult := stepEnv(env, action)
+      env = stepResult.env
+      nextState := stepResult.state
+      reward := stepResult.reward
+
+      # Store experience
+      exp := Experience{
+        state: state,
+        action: action,
+        reward: reward.value,
+        nextState: nextState,
+        done: reward.done
+      }
+      agent.replayBuffer = bufferAdd(agent.replayBuffer, exp)
+
+      # Train
+      agent = dqnTrain(agent)
+
+      episodeReward = episodeReward + reward.value
+      done = reward.done
+      state = nextState
+    }
+
+    episodeRewards = append(episodeRewards, episodeReward)
+
+    if episode % 10 == 0 {
+      print("Episode " + toString(episode) + " Reward: " + toString(episodeReward) + " Epsilon: " + toString(agent.epsilon))
+    }
+  }
+
+  return TrainDQNResult{agent: agent, episodeRewards: episodeRewards}
+}
+
+# Train PPO agent distributedly
+@scopes:distributed
+func trainPPO(agent PPOAgent, env Environment, numEpisodes int, stepsPerUpdate int) TrainPPOResult {
+  episodeRewards := []float{}
+
+  for episode := 0; episode < numEpisodes; episode++ {
+    # Collect trajectory
+    traj := collectTrajectory(env, stepsPerUpdate)
+
+    episodeReward := 0.0
+    for i := 0; i < traj.length; i++ {
+      episodeReward = episodeReward + traj.rewards[i]
+    }
+
+    # Add to agent
+    agent = ppoAddTrajectory(agent, traj)
+
+    # Train if enough trajectories
+    if len(agent.trajectories) >= 10 {
+      agent = ppoTrain(agent)
+    }
+
+    episodeRewards = append(episodeRewards, episodeReward)
+
+    if episode % 10 == 0 {
+      print("Episode " + toString(episode) + " Reward: " + toString(episodeReward))
+    }
+  }
+
+  return TrainPPOResult{agent: agent, episodeRewards: episodeRewards}
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func randomUniform() float {
+  # Random float [0, 1]
+  return 0.5
+}
+
+func randomInt(max int) int {
+  # Random integer [0, max)
+  return 0
+}
+
+func sampleCategorical(probs Tensor) int {
+  # Sample from categorical distribution
+  # Simplified - should do proper sampling
+  return argmax(probs)
+}
+
+@bridge("intToFloat")
+func toFloat(n int) float {
+  # Bridge to Nim: float(n)
+  return 0.0
+}

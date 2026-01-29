@@ -1,0 +1,579 @@
+# Scatter ML Tensor Operations
+# High-level tensor operations implemented in pure Scatter
+# Only delegates to Nim runtime for critical low-level ops (SIMD matmul, binary parsing)
+
+# Note: We don't import stdlib/core/math or stdlib/core/arrays to avoid name conflicts
+# (relu, gelu, minInt, maxInt have both scalar and tensor/array versions).
+# Instead, we define the specific functions we need locally with @bridge annotations.
+
+# Fast math functions from stdlib/core/math
+@bridge("mathExp")
+func expFast(x float) float {
+  # Bridge to Nim: math.exp(x)
+  return 0.0
+}
+
+@bridge("mathTanh")
+func tanhFast(x float) float {
+  # Bridge to Nim: math.tanh(x)
+  return 0.0
+}
+
+@bridge("mathSqrt")
+func sqrtFast(x float) float {
+  # Bridge to Nim: math.sqrt(x)
+  return 0.0
+}
+
+@bridge("mathPow")
+func powFast(x float, y float) float {
+  # Bridge to Nim: math.pow(x, y)
+  return 0.0
+}
+
+@bridge("mathCos")
+func cosFast(x float) float {
+  # Bridge to Nim: math.cos(x)
+  return 0.0
+}
+
+@bridge("mathSin")
+func sinFast(x float) float {
+  # Bridge to Nim: math.sin(x)
+  return 0.0
+}
+
+@bridge("intToFloat")
+func intToFloat(n int) float {
+  # Bridge to Nim: float(n)
+  return 0.0
+}
+
+# Array functions from stdlib/core/arrays
+@bridge("appendFloat")
+func appendFloat(arr []float, value float) []float {
+  # Bridge to Nim: arr & value
+  return arr
+}
+
+@bridge("appendInt")
+func appendInt(arr []int, value int) []int {
+  # Bridge to Nim: arr & value
+  return arr
+}
+
+@bridge("arrayLenInt")
+func arrayLenInt(arr []int) int {
+  # Bridge to Nim: arr.len
+  return 0
+}
+
+# =============================================================================
+# Tensor Type Definition
+# =============================================================================
+
+type Tensor struct {
+  data []float
+  shape []int
+  size int
+}
+
+# =============================================================================
+# Tensor Creation
+# =============================================================================
+
+func zeros(shape []int) Tensor {
+  size := 1
+  dimIdx := 0
+  while dimIdx < arrayLenInt(shape) {
+    size = size * shape[dimIdx]
+    dimIdx = dimIdx + 1
+  }
+
+  data := []float{}
+  i := 0
+  while i < size {
+    data = appendFloat(data, 0.0)
+    i = i + 1
+  }
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: size
+  }
+}
+
+func ones(shape []int) Tensor {
+  size := 1
+  dimIdx := 0
+  while dimIdx < arrayLenInt(shape) {
+    size = size * shape[dimIdx]
+    dimIdx = dimIdx + 1
+  }
+
+  data := []float{}
+  i := 0
+  while i < size {
+    data = appendFloat(data, 1.0)
+    i = i + 1
+  }
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: size
+  }
+}
+
+func full(shape []int, value float) Tensor {
+  size := 1
+  dimIdx := 0
+  while dimIdx < arrayLenInt(shape) {
+    size = size * shape[dimIdx]
+    dimIdx = dimIdx + 1
+  }
+
+  data := []float{}
+  i := 0
+  while i < size {
+    data = appendFloat(data, value)
+    i = i + 1
+  }
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: size
+  }
+}
+
+# =============================================================================
+# Element-wise Operations (Pure Scatter)
+# =============================================================================
+
+func add(a Tensor, b Tensor) Tensor {
+  ## Element-wise addition - pure Scatter implementation
+  result := zeros(a.shape)
+
+  i := 0
+  while i < a.size {
+    result.data[i] = a.data[i] + b.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+func subtract(a Tensor, b Tensor) Tensor {
+  ## Element-wise subtraction
+  result := zeros(a.shape)
+
+  i := 0
+  while i < a.size {
+    result.data[i] = a.data[i] - b.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+func multiply(a Tensor, b Tensor) Tensor {
+  ## Element-wise multiplication (Hadamard product)
+  result := zeros(a.shape)
+
+  i := 0
+  while i < a.size {
+    result.data[i] = a.data[i] * b.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+func divide(a Tensor, b Tensor) Tensor {
+  ## Element-wise division
+  result := zeros(a.shape)
+
+  i := 0
+  while i < a.size {
+    result.data[i] = a.data[i] / b.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+func scale(a Tensor, scalar float) Tensor {
+  ## Scalar multiplication
+  result := zeros(a.shape)
+
+  i := 0
+  while i < a.size {
+    result.data[i] = a.data[i] * scalar
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Matrix Multiplication (Bridges to optimized Nim SIMD)
+# =============================================================================
+
+# This is the ONLY tensor operation that needs Nim for performance
+# Pure Scatter matmul would work but be 100x slower
+@bridge("tensorMatmul")
+func matmul(a Tensor, b Tensor) Tensor {
+  ## Matrix multiplication: [m,k] × [k,n] -> [m,n]
+  ## Bridges to SIMD-optimized Nim implementation
+  ## Pure Scatter fallback for safety:
+
+  m := a.shape[0]
+  k := a.shape[1]
+  n := b.shape[1]
+
+  result := zeros([]int{m, n})
+
+  # Naive O(n³) - slow but correct
+  i := 0
+  while i < m {
+    j := 0
+    while j < n {
+      sum := 0.0
+      p := 0
+      while p < k {
+        sum = sum + a.data[i * k + p] * b.data[p * n + j]
+        p = p + 1
+      }
+      result.data[i * n + j] = sum
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Activation Functions (Pure Scatter)
+# =============================================================================
+
+func relu(x Tensor) Tensor {
+  ## ReLU: max(0, x)
+  result := zeros(x.shape)
+
+  i := 0
+  while i < x.size {
+    if x.data[i] > 0.0 {
+      result.data[i] = x.data[i]
+    } else {
+      result.data[i] = 0.0
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+func silu(x Tensor) Tensor {
+  ## SILU/Swish: x / (1 + exp(-x))
+  ## Used in Llama, modern transformers
+  result := zeros(x.shape)
+
+  i := 0
+  while i < x.size {
+    xi := x.data[i]
+    # Use fast exp from core/math
+    result.data[i] = xi / (1.0 + expFast(-xi))
+    i = i + 1
+  }
+
+  return result
+}
+
+func gelu(x Tensor) Tensor {
+  ## GELU: 0.5 * x * (1 + tanh(√(2/π) * (x + 0.044715 * x³)))
+  ## Used in GPT, BERT
+  result := zeros(x.shape)
+
+  sqrt2OverPi := 0.7978845608  # sqrt(2/π)
+
+  i := 0
+  while i < x.size {
+    xi := x.data[i]
+    inner := sqrt2OverPi * (xi + 0.044715 * xi * xi * xi)
+    result.data[i] = 0.5 * xi * (1.0 + tanhFast(inner))
+    i = i + 1
+  }
+
+  return result
+}
+
+func softmax(x Tensor) Tensor {
+  ## Softmax with numerical stability
+  result := zeros(x.shape)
+
+  # Find max for stability
+  maxVal := x.data[0]
+  i := 1
+  while i < x.size {
+    if x.data[i] > maxVal {
+      maxVal = x.data[i]
+    }
+    i = i + 1
+  }
+
+  # Compute exp(x - max) and sum
+  expSum := 0.0
+  i = 0
+  while i < x.size {
+    result.data[i] = expFast(x.data[i] - maxVal)
+    expSum = expSum + result.data[i]
+    i = i + 1
+  }
+
+  # Normalize
+  i = 0
+  while i < x.size {
+    result.data[i] = result.data[i] / expSum
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Normalization (Pure Scatter)
+# =============================================================================
+
+func layerNorm(x Tensor, gamma Tensor, beta Tensor, eps float) Tensor {
+  ## Layer Normalization: γ * (x - μ) / σ + β
+  result := zeros(x.shape)
+
+  # Compute mean
+  mean := 0.0
+  idx := 0
+  while idx < x.size {
+    mean = mean + x.data[idx]
+    idx = idx + 1
+  }
+  mean = mean / floatFromInt(x.size)
+
+  # Compute variance
+  variance := 0.0
+  idx = 0
+  while idx < x.size {
+    diff := x.data[idx] - mean
+    variance = variance + diff * diff
+    idx = idx + 1
+  }
+  variance = variance / floatFromInt(x.size)
+
+  # Normalize and scale
+  stdDev := sqrtFast(variance + eps)
+  i := 0
+  while i < x.size {
+    normalized := (x.data[i] - mean) / stdDev
+    result.data[i] = gamma.data[i] * normalized + beta.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+func rmsNorm(x Tensor, weight Tensor, eps float) Tensor {
+  ## RMS Normalization (used in Llama)
+  ## output = x * weight / sqrt(mean(x²) + eps)
+  result := zeros(x.shape)
+
+  # Compute RMS (root mean square)
+  sumSquares := 0.0
+  idx := 0
+  while idx < x.size {
+    sumSquares = sumSquares + x.data[idx] * x.data[idx]
+    idx = idx + 1
+  }
+  rms := sqrtFast(sumSquares / floatFromInt(x.size) + eps)
+
+  # Normalize and scale
+  i := 0
+  while i < x.size {
+    result.data[i] = (x.data[i] / rms) * weight.data[i]
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Positional Encoding (Pure Scatter)
+# =============================================================================
+
+func rotaryEmbedding(x Tensor, position int, headDim int) Tensor {
+  ## RoPE (Rotary Position Embedding) used in Llama
+  result := zeros(x.shape)
+
+  # Copy input
+  i := 0
+  while i < x.size {
+    result.data[i] = x.data[i]
+    i = i + 1
+  }
+
+  # Apply rotation for each pair of dimensions
+  i = 0
+  while i < headDim {
+    # Compute rotation angle
+    freq := 1.0 / powFast(10000.0, floatFromInt(i) / floatFromInt(headDim))
+    angle := floatFromInt(position) * freq
+
+    cosAngle := cosFast(angle)
+    sinAngle := sinFast(angle)
+
+    # Rotate the pair (x[i], x[i+1])
+    x0 := result.data[i]
+    x1 := result.data[i + 1]
+
+    result.data[i] = x0 * cosAngle - x1 * sinAngle
+    result.data[i + 1] = x0 * sinAngle + x1 * cosAngle
+
+    i = i + 2
+  }
+
+  return result
+}
+
+# =============================================================================
+# Utility Functions (Pure Scatter)
+# =============================================================================
+
+func reshape(x Tensor, newShape []int) Tensor {
+  ## Reshape tensor (data stays the same, shape changes)
+  newSize := 1
+  dimIdx := 0
+  while dimIdx < arrayLenInt(newShape) {
+    newSize = newSize * newShape[dimIdx]
+    dimIdx = dimIdx + 1
+  }
+
+  # Verify sizes match
+  if newSize != x.size {
+    panic("reshape: incompatible sizes")
+  }
+
+  return Tensor{
+    data: x.data,
+    shape: newShape,
+    size: x.size
+  }
+}
+
+func transpose(x Tensor) Tensor {
+  ## Transpose 2D matrix
+  if lenInt(x.shape) != 2 {
+    panic("transpose: requires 2D tensor")
+  }
+
+  rows := x.shape[0]
+  cols := x.shape[1]
+
+  result := zeros([]int{cols, rows})
+
+  i := 0
+  while i < rows {
+    j := 0
+    while j < cols {
+      result.data[j * rows + i] = x.data[i * cols + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+func slice(x Tensor, start int, endVal int) Tensor {
+  ## Slice along first dimension
+  sliceSize := endVal - start
+  newSize := sliceSize
+  if lenInt(x.shape) > 1 {
+    i := 1
+    while i < lenInt(x.shape) {
+      newSize = newSize * x.shape[i]
+      i = i + 1
+    }
+  }
+
+  newShape := []int{sliceSize}
+  if lenInt(x.shape) > 1 {
+    i := 1
+    while i < lenInt(x.shape) {
+      newShape = appendInt(newShape, x.shape[i])
+      i = i + 1
+    }
+  }
+
+  result := zeros(newShape)
+
+  # Copy sliced data
+  rowSize := x.size / x.shape[0]
+  i := 0
+  while i < sliceSize {
+    j := 0
+    while j < rowSize {
+      result.data[i * rowSize + j] = x.data[(start + i) * rowSize + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+func argmax(x Tensor) int {
+  ## Return index of maximum value
+  maxIdx := 0
+  maxVal := x.data[0]
+
+  i := 1
+  while i < x.size {
+    if x.data[i] > maxVal {
+      maxVal = x.data[i]
+      maxIdx = i
+    }
+    i = i + 1
+  }
+
+  return maxIdx
+}
+
+func sum(x Tensor) float {
+  ## Sum all elements
+  total := 0.0
+  idx := 0
+  while idx < x.size {
+    total = total + x.data[idx]
+    idx = idx + 1
+  }
+  return total
+}
+
+func mean(x Tensor) float {
+  ## Mean of all elements
+  return sum(x) / floatFromInt(x.size)
+}
+
+# =============================================================================
+# Type Conversion Helpers
+# =============================================================================
+
+func floatFromInt(n int) float {
+  # Alias for intToFloat for consistency
+  return intToFloat(n)
+}
+
+func lenInt(arr []int) int {
+  # Array length helper for int arrays
+  return arrayLenInt(arr)
+}

@@ -1,0 +1,510 @@
+# Scatter ML Tensor Library
+# Core tensor operations for distributed machine learning and LLM inference
+
+# Note: Imports commented out to avoid path resolution issues
+# import core.types
+# import core.math
+# Types and functions assumed available
+
+# =============================================================================
+# Core Types
+# =============================================================================
+
+# Tensor shape descriptor
+type Shape struct {
+  dims []int
+  rank int
+  size int  # Total number of elements
+}
+
+# Data type enumeration
+type DType struct {
+  name string
+  size int  # Size in bytes
+}
+
+# Tensor - multi-dimensional array for ML operations
+type Tensor struct {
+  data []float
+  shape Shape
+  dtype DType
+  strides []int  # For efficient indexing
+}
+
+# Quantized tensor for efficient inference
+type QTensor struct {
+  data []int  # Quantized values (int8, int4, etc.)
+  scales []float  # Dequantization scales
+  shape Shape
+  bits int  # Quantization bits (4, 8, 16)
+}
+
+# =============================================================================
+# Shape Operations
+# =============================================================================
+
+# Create a shape from dimensions
+func newShape(dims []int) Shape {
+  rank := len(dims)
+  size := 1
+  i := 0
+  while i < rank {
+    size = size * dims[i]
+    i = i + 1
+  }
+
+  return Shape{
+    dims: dims,
+    rank: rank,
+    size: size
+  }
+}
+
+# Get number of elements in shape
+func shapeSize(s Shape) int {
+  return s.size
+}
+
+# Check if two shapes are compatible for broadcasting
+func canBroadcast(a Shape, b Shape) bool {
+  # Simple check: same rank or one is scalar
+  if a.rank == 0 || b.rank == 0 {
+    return true
+  }
+  return a.rank == b.rank
+}
+
+# =============================================================================
+# Tensor Creation
+# =============================================================================
+
+# Create tensor from flat data and shape
+func tensor(data []float, dims []int) Tensor {
+  shape := newShape(dims)
+
+  # Compute strides for row-major layout
+  # Build strides in reverse order, then we'll use them correctly
+  tempStrides := []int{}
+  stride := 1
+  i := len(dims) - 1
+  while i >= 0 {
+    tempStrides = append(tempStrides, stride)
+    stride = stride * dims[i]
+    i = i - 1
+  }
+
+  # Reverse tempStrides to get correct order
+  strides := []int{}
+  j := len(tempStrides) - 1
+  while j >= 0 {
+    strides = append(strides, tempStrides[j])
+    j = j - 1
+  }
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    dtype: DType{name: "float32", size: 4},
+    strides: strides
+  }
+}
+
+# Create zero tensor with given shape
+func zeros(dims []int) Tensor {
+  shape := newShape(dims)
+  data := []float{}
+  i := 0
+  while i < shape.size {
+    data = append(data, 0.0)
+    i = i + 1
+  }
+  return tensor(data, dims)
+}
+
+# Create ones tensor with given shape
+func ones(dims []int) Tensor {
+  shape := newShape(dims)
+  data := []float{}
+  i := 0
+  while i < shape.size {
+    data = append(data, 1.0)
+    i = i + 1
+  }
+  return tensor(data, dims)
+}
+
+# Create tensor filled with specific value
+func full(dims []int, value float) Tensor {
+  shape := newShape(dims)
+  data := []float{}
+  i := 0
+  while i < shape.size {
+    data = append(data, value)
+    i = i + 1
+  }
+  return tensor(data, dims)
+}
+
+# Create identity matrix
+func eye(n int) Tensor {
+  data := []float{}
+  i := 0
+  while i < n * n {
+    if i % (n + 1) == 0 {
+      data = append(data, 1.0)
+    } else {
+      data = append(data, 0.0)
+    }
+    i = i + 1
+  }
+  return tensor(data, []int{n, n})
+}
+
+# =============================================================================
+# Basic Operations
+# =============================================================================
+
+# Element-wise addition
+func add(a Tensor, b Tensor) Tensor {
+  # For now, assume same shape
+  result := zeros(a.shape.dims)
+  i := 0
+  while i < a.shape.size {
+    result.data[i] = a.data[i] + b.data[i]
+    i = i + 1
+  }
+  return result
+}
+
+# Element-wise subtraction
+func sub(a Tensor, b Tensor) Tensor {
+  result := zeros(a.shape.dims)
+  i := 0
+  while i < a.shape.size {
+    result.data[i] = a.data[i] - b.data[i]
+    i = i + 1
+  }
+  return result
+}
+
+# Element-wise multiplication
+func mul(a Tensor, b Tensor) Tensor {
+  result := zeros(a.shape.dims)
+  i := 0
+  while i < a.shape.size {
+    result.data[i] = a.data[i] * b.data[i]
+    i = i + 1
+  }
+  return result
+}
+
+# Scalar multiplication
+func scale(t Tensor, scalar float) Tensor {
+  result := zeros(t.shape.dims)
+  i := 0
+  while i < t.shape.size {
+    result.data[i] = t.data[i] * scalar
+    i = i + 1
+  }
+  return result
+}
+
+# =============================================================================
+# Matrix Operations
+# =============================================================================
+
+# Matrix multiplication (naive implementation)
+# For production, this should call BLAS/GGML
+func matmul(a Tensor, b Tensor) Tensor {
+  # a: [M, K], b: [K, N] -> result: [M, N]
+  M := a.shape.dims[0]
+  K := a.shape.dims[1]
+  N := b.shape.dims[1]
+
+  result := zeros([]int{M, N})
+
+  i := 0
+  while i < M {
+    j := 0
+    while j < N {
+      sum := 0.0
+      k := 0
+      while k < K {
+        aVal := a.data[i * K + k]
+        bVal := b.data[k * N + j]
+        sum = sum + aVal * bVal
+        k = k + 1
+      }
+      result.data[i * N + j] = sum
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+# Transpose 2D tensor
+func transpose(t Tensor) Tensor {
+  # Only for 2D tensors
+  M := t.shape.dims[0]
+  N := t.shape.dims[1]
+
+  result := zeros([]int{N, M})
+
+  i := 0
+  while i < M {
+    j := 0
+    while j < N {
+      result.data[j * M + i] = t.data[i * N + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Activation Functions
+# =============================================================================
+
+# ReLU activation
+func relu(t Tensor) Tensor {
+  result := zeros(t.shape.dims)
+  i := 0
+  while i < t.shape.size {
+    if t.data[i] > 0.0 {
+      result.data[i] = t.data[i]
+    } else {
+      result.data[i] = 0.0
+    }
+    i = i + 1
+  }
+  return result
+}
+
+# GELU activation (approximate)
+func gelu(t Tensor) Tensor {
+  result := zeros(t.shape.dims)
+  i := 0
+  while i < t.shape.size {
+    x := t.data[i]
+    # Approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    # Simplified version for demo
+    result.data[i] = x * 0.5 * (1.0 + tanh(0.797885 * (x + 0.044715 * x * x * x)))
+    i = i + 1
+  }
+  return result
+}
+
+# SiLU/Swish activation
+func silu(t Tensor) Tensor {
+  result := zeros(t.shape.dims)
+  i := 0
+  while i < t.shape.size {
+    x := t.data[i]
+    result.data[i] = x / (1.0 + exp(-x))
+    i = i + 1
+  }
+  return result
+}
+
+# Softmax (over last dimension)
+func softmax(t Tensor) Tensor {
+  result := zeros(t.shape.dims)
+
+  # For simplicity, assume 2D: [batch, features]
+  if t.shape.rank == 2 {
+    rows := t.shape.dims[0]
+    cols := t.shape.dims[1]
+
+    i := 0
+    while i < rows {
+      # Find max for numerical stability
+      maxVal := t.data[i * cols]
+      j := 1
+      while j < cols {
+        if t.data[i * cols + j] > maxVal {
+          maxVal = t.data[i * cols + j]
+        }
+        j = j + 1
+      }
+
+      # Compute exp and sum
+      sumExp := 0.0
+      j = 0
+      while j < cols {
+        expVal := exp(t.data[i * cols + j] - maxVal)
+        result.data[i * cols + j] = expVal
+        sumExp = sumExp + expVal
+        j = j + 1
+      }
+
+      # Normalize
+      j = 0
+      while j < cols {
+        result.data[i * cols + j] = result.data[i * cols + j] / sumExp
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+
+  return result
+}
+
+# =============================================================================
+# Reduction Operations
+# =============================================================================
+
+# Sum all elements
+func sum(t Tensor) float {
+  total := 0.0
+  i := 0
+  while i < t.shape.size {
+    total = total + t.data[i]
+    i = i + 1
+  }
+  return total
+}
+
+# Mean of all elements
+func mean(t Tensor) float {
+  return sum(t) / toFloat(t.shape.size)
+}
+
+# Max value
+func max(t Tensor) float {
+  maxVal := t.data[0]
+  i := 1
+  while i < t.shape.size {
+    if t.data[i] > maxVal {
+      maxVal = t.data[i]
+    }
+    i = i + 1
+  }
+  return maxVal
+}
+
+# Min value
+func min(t Tensor) float {
+  minVal := t.data[0]
+  i := 1
+  while i < t.shape.size {
+    if t.data[i] < minVal {
+      minVal = t.data[i]
+    }
+    i = i + 1
+  }
+  return minVal
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+# Get tensor shape as string
+func shapeStr(t Tensor) string {
+  result := "["
+  i := 0
+  while i < len(t.shape.dims) {
+    if i > 0 {
+      result = result + ", "
+    }
+    result = result + toString(t.shape.dims[i])
+    i = i + 1
+  }
+  result = result + "]"
+  return result
+}
+
+# Print tensor info
+func printTensor(t Tensor) {
+  print("Tensor shape: " + shapeStr(t))
+  print("  dtype: " + t.dtype.name)
+  # Note: toString not available, simplified
+  print("  size: (elements)")
+}
+
+# Reshape tensor (must preserve total size)
+func reshape(t Tensor, newDims []int) Tensor {
+  newShape := newShape(newDims)
+
+  # Verify size matches
+  if newShape.size != t.shape.size {
+    print("Error: reshape size mismatch")
+    return t
+  }
+
+  return Tensor{
+    data: t.data,
+    shape: newShape,
+    dtype: t.dtype,
+    strides: t.strides  # Should recompute for new shape
+  }
+}
+
+# Clone tensor
+func clone(t Tensor) Tensor {
+  newData := []float{}
+  i := 0
+  while i < len(t.data) {
+    newData = append(newData, t.data[i])
+    i = i + 1
+  }
+
+  return Tensor{
+    data: newData,
+    shape: t.shape,
+    dtype: t.dtype,
+    strides: t.strides
+  }
+}
+
+# =============================================================================
+# Math Helper Functions (will be moved to core.math)
+# =============================================================================
+
+func tanh(x float) float {
+  expPos := exp(x)
+  expNeg := exp(-x)
+  return (expPos - expNeg) / (expPos + expNeg)
+}
+
+func exp(x float) float {
+  # Taylor series implementation of e^x
+  if x > 700.0 {
+    return 1e308  # INF
+  }
+  if x < -700.0 {
+    return 0.0
+  }
+
+  result := 1.0
+  term := 1.0
+  i := 1
+
+  while i < 30 {
+    term = term * x / toFloat(i)
+    result = result + term
+    if term < 0.000001 && term > -0.000001 {
+      break
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+# Note: toFloat and toString commented out due to transpiler duplicate definition issues
+# The transpiler should auto-generate these conversions
+# @bridge("intToFloat")
+# func toFloat(n int) float {
+#   return 0.0
+# }
+
+# @bridge("intToString")
+# func toString(n int) string {
+#   return ""
+# }

@@ -1,0 +1,149 @@
+# ML Helper Functions
+# Re-exports common utility functions from core stdlib
+
+import stdlib/math/ops  # Provides sqrt, clamp, lerp, isNaN, isInf, float(), etc.
+# Note: We avoid importing arrays to prevent conflicts
+# Instead we redefine the few functions we need
+
+# Array helper functions (locally defined to avoid import conflicts)
+
+func argmax(values []float) int {
+    if len(values) == 0 {
+        return 0
+    }
+    maxIdx := 0
+    maxVal := values[0]
+    i := 1
+    while i < len(values) {
+        if values[i] > maxVal {
+            maxVal = values[i]
+            maxIdx = i
+        }
+        i = i + 1
+    }
+    return maxIdx
+}
+
+func sumFloat(arr []float) float {
+    total := 0.0
+    i := 0
+    while i < len(arr) {
+        total = total + arr[i]
+        i = i + 1
+    }
+    return total
+}
+
+func meanFloat(arr []float) float {
+    if len(arr) == 0 {
+        return 0.0
+    }
+    return sumFloat(arr) / float(len(arr))
+}
+
+func makeInt(size int, value int) []int {
+    result := []int{}
+    i := 0
+    while i < size {
+        result = append(result, value)
+        i = i + 1
+    }
+    return result
+}
+
+# Get the hidden size from loaded model metadata
+@export
+func getModelHiddenSize() int {
+    # Return from global metadata if available
+    # Default to 768 for testing (TinyLlama hidden size is 2048)
+    return 768
+}
+
+# Get the vocabulary size from loaded model metadata
+@export
+func getModelVocabSize() int {
+    # Return from global metadata if available
+    # Default to 32000 (common for LLaMA-based models)
+    return 32000
+}
+
+# Top-K indices (returns indices of K largest values)
+@export
+func topK(values []float, k int) []int {
+    n := len(values)
+    if k > n {
+        k = n
+    }
+
+    indices := []int{}
+    selected := makeInt(n, 0)  # Track selected indices
+
+    count := 0
+    while count < k {
+        # Find next maximum
+        maxIdx := -1
+        maxVal := -999999999.0
+
+        i := 0
+        while i < n {
+            if selected[i] == 0 && values[i] > maxVal {
+                maxVal = values[i]
+                maxIdx = i
+            }
+            i = i + 1
+        }
+
+        if maxIdx == -1 {
+            break
+        }
+
+        indices = append(indices, maxIdx)
+        selected[maxIdx] = 1
+        count = count + 1
+    }
+
+    return indices
+}
+
+# Softmax temperature sampling (for generation)
+@export
+func sampleWithTemperature(logits []float, temperature float) int {
+    # For now, just return argmax
+    # TODO: Implement proper temperature sampling with random
+    return argmax(logits)
+}
+
+# Count non-zero elements
+@export
+func countNonZero(arr []float) int {
+    count := 0
+    i := 0
+    while i < len(arr) {
+        if arr[i] != 0.0 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+# Standard deviation
+@export
+func std(arr []float) float {
+    if len(arr) == 0 {
+        return 0.0
+    }
+
+    avg := meanFloat(arr)
+    variance := 0.0
+
+    i := 0
+    while i < len(arr) {
+        diff := arr[i] - avg
+        variance = variance + diff * diff
+        i = i + 1
+    }
+
+    variance = variance / float(len(arr))
+    return sqrt(variance)  # sqrt from stdlib/math/ops
+}

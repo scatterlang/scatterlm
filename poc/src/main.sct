@@ -1,0 +1,330 @@
+# ScatterLM - Privacy-first Distributed LLM Inference
+# Compile-time privacy enforcement via @privacy annotations
+
+import inference
+import time
+import strings
+import arrays
+import os
+
+# =============================================================================
+# Types - Privacy annotations control WHERE data can flow
+# =============================================================================
+
+# Sensitive data - COMPILE-TIME block on send()
+# Attempting send(SensitivePrompt{...}, "anywhere") is a compile error
+@privacy:secret
+type SensitivePrompt struct {
+  content string
+  context string
+}
+
+# Internal data - can go to LAN peers but not cloud
+@scopes:lan
+type InternalPrompt struct {
+  content string
+  department string
+}
+
+# Generic data - can go anywhere including cloud providers
+type GenericPrompt struct {
+  content string
+}
+
+type InferenceResult struct {
+  response string
+  model string
+  provider string
+  latencyMs int
+}
+
+type ProviderInfo struct {
+  name string
+  endpoint string
+  available bool
+}
+
+# =============================================================================
+# Provider Detection
+# =============================================================================
+
+func getAvailableProviders() []ProviderInfo {
+  providers := []ProviderInfo{}
+
+  # Ollama: Assume available on localhost (will fallback if not)
+  # We don't check connection here to avoid startup delays/errors
+  p1 := ProviderInfo{
+    name: "ollama",
+    endpoint: "http://localhost:11434",
+    available: true  # Assume available, actual calls will fallback if needed
+  }
+  providers = append(providers, p1)
+
+  # OpenRouter: Available if API key is set
+  apiKey := os.getEnv("OPENROUTER_API_KEY")
+  openrouterAvailable := len(apiKey) > 0
+
+  p2 := ProviderInfo{
+    name: "openrouter",
+    endpoint: "https://openrouter.ai/api/v1",
+    available: openrouterAvailable
+  }
+  providers = append(providers, p2)
+
+  return providers
+}
+
+# =============================================================================
+# Local Inference (for sensitive data)
+# =============================================================================
+
+# This function handles @privacy:secret data - it CANNOT be distributed
+# The SensitivePrompt type blocks any attempt to send() it
+func inferLocal(prompt SensitivePrompt) InferenceResult {
+  # SECURITY: This data CANNOT leave the device - enforced at compile time
+  startTime := time.now()
+
+  # Try to call local Ollama
+  models := inference.listModels()
+  if len(models) > 0 {
+    # Use local Ollama
+    msgs := []ChatMessage{}
+    msgs = arrays.append(msgs, inference.userMessage(prompt.content))
+
+    response := inference.chat(models[0].name, msgs)
+    latency := int(time.now() - startTime)
+
+    return InferenceResult{
+      response: response.content,
+      model: response.model,
+      provider: "local:ollama",
+      latencyMs: latency
+    }
+  }
+
+  # Fallback: simulated response if no Ollama
+  return InferenceResult{
+    response: "[LOCAL INFERENCE - SIMULATED] Processed sensitive query securely on this device. Data never left local machine. (Install Ollama for real inference)",
+    model: "simulated",
+    provider: "local:fallback",
+    latencyMs: 1
+  }
+}
+
+# =============================================================================
+# LAN Peer Inference (for internal data)
+# =============================================================================
+
+# This function handles @scopes:lan data - can distribute to LAN peers only
+@scopes:lan
+@parallel
+func inferOnPeer(prompt InternalPrompt) InferenceResult {
+  # Uses local Ollama or @parallel distribution to LAN peers
+  # Data CANNOT go to cloud - enforced by @scopes:lan
+  startTime := time.now()
+
+  models := inference.listModels()
+  if len(models) > 0 {
+    # Use local Ollama (or distributed peer if @parallel routing selects one)
+    msgs := []ChatMessage{}
+    msgs = arrays.append(msgs, inference.userMessage(prompt.content))
+    msgs = arrays.append(msgs, inference.systemMessage("Department context: " + prompt.department))
+
+    response := inference.chat(models[0].name, msgs)
+    latency := int(time.now() - startTime)
+
+    return InferenceResult{
+      response: response.content,
+      model: response.model,
+      provider: "lan:ollama",
+      latencyMs: latency
+    }
+  }
+
+  # Fallback: simulated
+  return InferenceResult{
+    response: "[LAN INFERENCE - SIMULATED] Processed internal query (department: " + prompt.department + "). Data stayed within LAN. (Install Ollama for real inference)",
+    model: "simulated",
+    provider: "lan:fallback",
+    latencyMs: 1
+  }
+}
+
+# =============================================================================
+# Cloud Inference (for generic data)
+# =============================================================================
+
+# This function handles GenericPrompt - can go anywhere including cloud
+# Uses OpenRouter API if OPENROUTER_API_KEY is set, otherwise local Ollama
+@scopes:distributed
+@parallel
+func inferCloud(prompt GenericPrompt) InferenceResult {
+  startTime := time.now()
+
+  # Check for OpenRouter API key
+  apiKey := os.getEnv("OPENROUTER_API_KEY")
+
+  if len(apiKey) > 0 {
+    # Use OpenRouter cloud API
+    inference.setEndpoint("https://openrouter.ai/api/v1")
+    inference.setApiKey(apiKey)
+
+    msgs := []ChatMessage{}
+    msgs = arrays.append(msgs, inference.userMessage(prompt.content))
+
+    response := inference.chat("meta-llama/llama-3.2-3b-instruct:free", msgs)
+    latency := int(time.now() - startTime)
+
+    return InferenceResult{
+      response: response.content,
+      model: response.model,
+      provider: "cloud:openrouter",
+      latencyMs: latency
+    }
+  }
+
+  # Fallback to local Ollama
+  models := inference.listModels()
+  if len(models) > 0 {
+    msgs := []ChatMessage{}
+    msgs = arrays.append(msgs, inference.userMessage(prompt.content))
+
+    response := inference.chat(models[0].name, msgs)
+    latency := int(time.now() - startTime)
+
+    return InferenceResult{
+      response: response.content,
+      model: response.model,
+      provider: "local:ollama (cloud fallback)",
+      latencyMs: latency
+    }
+  }
+
+  # Final fallback: simulated
+  return InferenceResult{
+    response: "[CLOUD INFERENCE - SIMULATED] Query: '" + prompt.content + "'. Set OPENROUTER_API_KEY or install Ollama for real inference.",
+    model: "simulated",
+    provider: "cloud:fallback",
+    latencyMs: 1
+  }
+}
+
+# =============================================================================
+# Privacy-Aware Router
+# =============================================================================
+
+# Detect if content contains sensitive patterns
+func containsSensitiveData(content string) bool {
+  patterns := []string{"password", "secret", "api_key", "token", "ssn",
+               "credit card", "social security", "private key"}
+  lowerContent := strings.toLower(content)
+  for pattern in patterns {
+    if strings.contains(lowerContent, pattern) {
+      return true
+    }
+  }
+  return false
+}
+
+# Detect if content is internal/work-related
+func isInternalData(content string) bool {
+  patterns := []string{"internal", "confidential", "company", "proprietary",
+               "employee", "salary", "budget", "strategy"}
+  lowerContent := strings.toLower(content)
+  for pattern in patterns {
+    if strings.contains(lowerContent, pattern) {
+      return true
+    }
+  }
+  return false
+}
+
+# Main routing function - classifies and routes based on privacy
+# Requires lan + distributed scopes since it can call functions in those scopes
+@scopes:lan,distributed
+func ask(content string) InferenceResult {
+  if containsSensitiveData(content) {
+    print("[ROUTING] Sensitive data detected -> LOCAL ONLY")
+    # Create SensitivePrompt - this type CANNOT be sent anywhere
+    prompt := SensitivePrompt{
+      content: content,
+      context: "auto-detected as sensitive"
+    }
+    return inferLocal(prompt)
+  }
+
+  if isInternalData(content) {
+    print("[ROUTING] Internal data detected -> LAN PEERS OK")
+    prompt := InternalPrompt{
+      content: content,
+      department: "auto"
+    }
+    return inferOnPeer(prompt)
+  }
+
+  print("[ROUTING] Generic query -> CLOUD OK")
+  prompt := GenericPrompt{content: content}
+  return inferCloud(prompt)
+}
+
+# =============================================================================
+# Demo
+# =============================================================================
+
+@scopes:lan,distributed
+func main() {
+  print("=================================================================")
+  print("         ScatterLM - Privacy-First Distributed LLM")
+  print("=================================================================")
+  print("  @privacy:secret     -> Compile-time block on send()")
+  print("  @scopes:lan         -> Can distribute to LAN peers")
+  print("  @scopes:distributed -> Can go to cloud")
+  print("=================================================================")
+  print("")
+
+  # Show available providers
+  print("=== Available Providers ===")
+  providers := getAvailableProviders()
+  for p in providers {
+    status := "[OFFLINE]"
+    if p.available {
+      status = "[ONLINE]"
+    }
+    print("  " + status + " " + p.name + " (" + p.endpoint + ")")
+  }
+  print("")
+  print("Note: Install Ollama (https://ollama.ai) or set OPENROUTER_API_KEY for real inference")
+  print("")
+
+  # Demo 1: Sensitive query (password) - MUST stay local
+  print("=== DEMO 1: Sensitive Query ===")
+  print("Input: \"Is my password hunter2 secure?\"")
+  r1 := ask("Is my password hunter2 secure?")
+  print("Response: " + r1.response)
+  print("Provider: " + r1.provider)
+  print("")
+
+  # Demo 2: Internal query - can go to LAN peers
+  print("=== DEMO 2: Internal Query ===")
+  print("Input: \"Summarize our internal Q4 budget strategy\"")
+  r2 := ask("Summarize our internal Q4 budget strategy")
+  print("Response: " + r2.response)
+  print("Provider: " + r2.provider)
+  print("")
+
+  # Demo 3: Generic query - can go to cloud
+  print("=== DEMO 3: Generic Query ===")
+  print("Input: \"What is the capital of France?\"")
+  r3 := ask("What is the capital of France?")
+  print("Response: " + r3.response)
+  print("Provider: " + r3.provider)
+  print("")
+
+  # Compile-time safety demonstration
+  print("=== COMPILE-TIME SAFETY ===")
+  print("The following would NOT compile:")
+  print("  send(SensitivePrompt{...}, \"cloud:openrouter\")")
+  print("  -> Error: SensitivePrompt is @privacy:secret, cannot be transmitted")
+  print("")
+  print("This is enforced at COMPILE TIME, not runtime!")
+}

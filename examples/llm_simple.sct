@@ -1,0 +1,153 @@
+# Simple Distributed LLM Inference Example
+# Demonstrates using the distributed transformer implementation
+
+import stdlib/ml/llm_core
+
+# Create a small test configuration (GPT-2 Small style)
+func createTestConfig() ModelConfig {
+  return ModelConfig{
+    vocabSize: 50257,
+    hiddenSize: 768,
+    numLayers: 12,
+    numHeads: 12,
+    maxSeqLen: 1024,
+    ffnHiddenSize: 3072,
+    useQuantization: false,
+    quantBits: 8
+  }
+}
+
+# Initialize a simple model (in practice, would load weights)
+func createTestModel(config ModelConfig) TransformerModel {
+  # Create empty layers
+  layers := []TransformerLayer{}
+
+  # In a real implementation, we would load weights from disk
+  # For now, create placeholder layers
+  i := 0
+  while i < config.numLayers {
+    layer := TransformerLayer{
+      attnWeights: AttentionWeights{
+        qWeight: QTensor{
+          data: []int{},
+          scales: []float{},
+          shape: []int{config.hiddenSize, config.hiddenSize},
+          size: config.hiddenSize * config.hiddenSize,
+          groupSize: 64
+        },
+        kWeight: QTensor{
+          data: []int{},
+          scales: []float{},
+          shape: []int{config.hiddenSize, config.hiddenSize},
+          size: config.hiddenSize * config.hiddenSize,
+          groupSize: 64
+        },
+        vWeight: QTensor{
+          data: []int{},
+          scales: []float{},
+          shape: []int{config.hiddenSize, config.hiddenSize},
+          size: config.hiddenSize * config.hiddenSize,
+          groupSize: 64
+        },
+        oWeight: QTensor{
+          data: []int{},
+          scales: []float{},
+          shape: []int{config.hiddenSize, config.hiddenSize},
+          size: config.hiddenSize * config.hiddenSize,
+          groupSize: 64
+        }
+      },
+      ffnWeights: FFNWeights{
+        w1: QTensor{
+          data: []int{},
+          scales: []float{},
+          shape: []int{config.hiddenSize, config.ffnHiddenSize},
+          size: config.hiddenSize * config.ffnHiddenSize,
+          groupSize: 64
+        },
+        w2: QTensor{
+          data: []int{},
+          scales: []float{},
+          shape: []int{config.ffnHiddenSize, config.hiddenSize},
+          size: config.ffnHiddenSize * config.hiddenSize,
+          groupSize: 64
+        }
+      },
+      ln1Gamma: Tensor{
+        data: []float{},
+        shape: []int{config.hiddenSize},
+        size: config.hiddenSize
+      },
+      ln1Beta: Tensor{
+        data: []float{},
+        shape: []int{config.hiddenSize},
+        size: config.hiddenSize
+      },
+      ln2Gamma: Tensor{
+        data: []float{},
+        shape: []int{config.hiddenSize},
+        size: config.hiddenSize
+      },
+      ln2Beta: Tensor{
+        data: []float{},
+        shape: []int{config.hiddenSize},
+        size: config.hiddenSize
+      }
+    }
+
+    layers = append(layers, layer)
+    i = i + 1
+  }
+
+  return TransformerModel{
+    config: config,
+    embedding: QTensor{
+      data: []int{},
+      scales: []float{},
+      shape: []int{config.vocabSize, config.hiddenSize},
+      size: config.vocabSize * config.hiddenSize,
+      groupSize: 64
+    },
+    layers: layers,
+    finalLnGamma: Tensor{
+      data: []float{},
+      shape: []int{config.hiddenSize},
+      size: config.hiddenSize
+    },
+    finalLnBeta: Tensor{
+      data: []float{},
+      shape: []int{config.hiddenSize},
+      size: config.hiddenSize
+    },
+    lmHead: QTensor{
+      data: []int{},
+      scales: []float{},
+      shape: []int{config.hiddenSize, config.vocabSize},
+      size: config.hiddenSize * config.vocabSize,
+      groupSize: 64
+    }
+  }
+}
+
+# Run inference
+@scopes:distributed
+func main() {
+  print("Creating model configuration...")
+  config := createTestConfig()
+
+  print("Initializing model...")
+  model := createTestModel(config)
+
+  print("Running inference...")
+
+  # Test prompt (in practice, would tokenize real text)
+  prompt := []int{1, 2, 3, 4, 5}
+
+  # Generate 10 tokens
+  # This will automatically distribute across available nodes
+  result := chatCompletion(model, "Hello, how are you?", 10)
+
+  print("Generation complete!")
+  print("Tokens generated: ")
+  # In practice, would detokenize and print text
+}

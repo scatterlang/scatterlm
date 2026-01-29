@@ -1,0 +1,324 @@
+# Tensor Types and Operations for ScatterLM
+# CPU-based tensor operations for LLM inference
+
+# ==============================================================================
+# Tensor Type
+# ==============================================================================
+
+type Tensor struct {
+  data []float32
+  shape []int
+  size int  # Total number of elements
+}
+
+# ==============================================================================
+# Tensor Creation
+# ==============================================================================
+
+func createTensor(shape []int) Tensor {
+  # Calculate total size
+  totalSize := 1
+  i := 0
+  while i < len(shape) {
+    totalSize = totalSize * shape[i]
+    i = i + 1
+  }
+
+  # Create empty data array
+  data := []float32{}
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: totalSize
+  }
+}
+
+func createTensorWithData(data []float32, shape []int) Tensor {
+  totalSize := 1
+  i := 0
+  while i < len(shape) {
+    totalSize = totalSize * shape[i]
+    i = i + 1
+  }
+
+  return Tensor{
+    data: data,
+    shape: shape,
+    size: totalSize
+  }
+}
+
+# ==============================================================================
+# Tensor Info
+# ==============================================================================
+
+func getTensorShape(t Tensor) []int {
+  return t.shape
+}
+
+func getTensorSize(t Tensor) int {
+  return t.size
+}
+
+func getTensorNDims(t Tensor) int {
+  return len(t.shape)
+}
+
+func getTensorDim(t Tensor, idx int) int {
+  if idx < 0 {
+    return 0
+  }
+  if idx >= len(t.shape) {
+    return 0
+  }
+  return t.shape[idx]
+}
+
+# ==============================================================================
+# Element Access
+# ==============================================================================
+
+func getTensorElement(t Tensor, idx int) float32 {
+  if idx < 0 {
+    return 0.0
+  }
+  if idx >= len(t.data) {
+    return 0.0
+  }
+  return t.data[idx]
+}
+
+func setTensorElement(t Tensor, idx int, value float32) Tensor {
+  if idx >= 0 {
+    if idx < len(t.data) {
+      t.data[idx] = value
+    }
+  }
+  return t
+}
+
+# ==============================================================================
+# Basic Operations (will use Nim bridge for performance)
+# ==============================================================================
+
+# Matrix multiplication: C = A @ B
+# A: [m, k], B: [k, n] -> C: [m, n]
+func matmul(a Tensor, b Tensor) Tensor {
+  # Validate shapes
+  if len(a.shape) != 2 {
+    return createTensor([]int{0, 0})
+  }
+  if len(b.shape) != 2 {
+    return createTensor([]int{0, 0})
+  }
+
+  m := a.shape[0]
+  k := a.shape[1]
+  n := b.shape[1]
+
+  if b.shape[0] != k {
+    return createTensor([]int{0, 0})
+  }
+
+  # Create result tensor
+  result := createTensor([]int{m, n})
+
+  # TODO: Call Nim bridge for actual computation
+  # For now, return empty result
+  return result
+}
+
+# Element-wise addition
+func add(a Tensor, b Tensor) Tensor {
+  # Validate same shape
+  if len(a.shape) != len(b.shape) {
+    return a
+  }
+
+  i := 0
+  while i < len(a.shape) {
+    if a.shape[i] != b.shape[i] {
+      return a
+    }
+    i = i + 1
+  }
+
+  # Create result
+  result := createTensor(a.shape)
+
+  # Element-wise addition
+  i = 0
+  while i < a.size {
+    sum := a.data[i] + b.data[i]
+    result = setTensorElement(result, i, sum)
+    i = i + 1
+  }
+
+  return result
+}
+
+# Element-wise multiplication
+func mul(a Tensor, b Tensor) Tensor {
+  if len(a.shape) != len(b.shape) {
+    return a
+  }
+
+  result := createTensor(a.shape)
+
+  i := 0
+  while i < a.size {
+    product := a.data[i] * b.data[i]
+    result = setTensorElement(result, i, product)
+    i = i + 1
+  }
+
+  return result
+}
+
+# Scalar multiplication
+func mulScalar(t Tensor, scalar float32) Tensor {
+  result := createTensor(t.shape)
+
+  i := 0
+  while i < t.size {
+    product := t.data[i] * scalar
+    result = setTensorElement(result, i, product)
+    i = i + 1
+  }
+
+  return result
+}
+
+# ==============================================================================
+# Advanced Operations
+# ==============================================================================
+
+# RMS Normalization
+# RMSNorm(x) = x / sqrt(mean(x^2) + eps) * weight
+func rmsnorm(x Tensor, weight Tensor, eps float32) Tensor {
+  # Calculate RMS
+  sumSquares := 0.0
+  i := 0
+  while i < x.size {
+    val := x.data[i]
+    sumSquares = sumSquares + (val * val)
+    i = i + 1
+  }
+
+  mean := sumSquares / float32(x.size)
+  rms := sqrt(mean + eps)
+
+  # Normalize and scale
+  result := createTensor(x.shape)
+  i = 0
+  while i < x.size {
+    normalized := x.data[i] / rms
+    scaled := normalized * weight.data[i]
+    result = setTensorElement(result, i, scaled)
+    i = i + 1
+  }
+
+  return result
+}
+
+# Softmax: exp(x_i) / sum(exp(x_j))
+func softmax(x Tensor) Tensor {
+  # Find max for numerical stability
+  maxVal := x.data[0]
+  i := 1
+  while i < x.size {
+    if x.data[i] > maxVal {
+      maxVal = x.data[i]
+    }
+    i = i + 1
+  }
+
+  # Compute exp(x - max) and sum
+  expSum := 0.0
+  expVals := []float32{}
+  i = 0
+  while i < x.size {
+    expVal := exp(x.data[i] - maxVal)
+    expVals = append(expVals, expVal)
+    expSum = expSum + expVal
+    i = i + 1
+  }
+
+  # Normalize
+  result := createTensor(x.shape)
+  i = 0
+  while i < x.size {
+    normalized := expVals[i] / expSum
+    result = setTensorElement(result, i, normalized)
+    i = i + 1
+  }
+
+  return result
+}
+
+# ==============================================================================
+# Math Helpers (will be in stdlib eventually)
+# ==============================================================================
+
+func sqrt(x float32) float32 {
+  # TODO: Use actual sqrt from math library
+  # For now, rough approximation using Newton's method
+  if x <= 0.0 {
+    return 0.0
+  }
+
+  guess := x / 2.0
+  iterations := 10
+  i := 0
+  while i < iterations {
+    guess = (guess + x / guess) / 2.0
+    i = i + 1
+  }
+
+  return guess
+}
+
+func exp(x float32) float32 {
+  # TODO: Use actual exp from math library
+  # For now, very rough approximation: e^x ≈ 1 + x + x^2/2 + x^3/6
+  # Only accurate for small x
+  if x > 10.0 {
+    return 22026.0  # e^10
+  }
+  if x < -10.0 {
+    return 0.0
+  }
+
+  result := 1.0 + x
+  term := x
+  i := 2
+  while i <= 10 {
+    term = term * x / float32(i)
+    result = result + term
+    i = i + 1
+  }
+
+  return result
+}
+
+func abs(x float32) float32 {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+func max(a float32, b float32) float32 {
+  if a > b {
+    return a
+  }
+  return b
+}
+
+func min(a float32, b float32) float32 {
+  if a < b {
+    return a
+  }
+  return b
+}

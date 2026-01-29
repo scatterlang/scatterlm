@@ -1,0 +1,261 @@
+# LLM Inference Bridge
+# Bridges to Nim runtime for LLM inference, tokenization, and generation
+#
+# This exposes high-performance inference capabilities from the Nim runtime
+# to Scatter code for practical LLM usage.
+
+# =============================================================================
+# Chat Message Types
+# =============================================================================
+
+type ChatMessage struct {
+  role string      # "system", "user", "assistant"
+  content string
+}
+
+type ChatResponse struct {
+  content string
+  model string
+  finishReason string
+  tokensUsed int
+}
+
+# Helper to create messages
+func systemMessage(content string) ChatMessage {
+  return ChatMessage{
+    role: "system",
+    content: content
+  }
+}
+
+func userMessage(content string) ChatMessage {
+  return ChatMessage{
+    role: "user",
+    content: content
+  }
+}
+
+func assistantMessage(content string) ChatMessage {
+  return ChatMessage{
+    role: "assistant",
+    content: content
+  }
+}
+
+# =============================================================================
+# Model Management
+# =============================================================================
+
+type ModelInfo struct {
+  name string
+  size int
+  family string
+  parameterSize string
+  quantization string
+}
+
+# List available models (Ollama, local, etc.)
+@bridge("inferenceListModels")
+func listModels() []ModelInfo {
+  # Bridge to Nim: List models from Ollama or local model directory
+  return []ModelInfo{}
+}
+
+# Load a model into memory
+@bridge("inferenceLoadModel")
+func loadModel(modelPath string) bool {
+  # Bridge to Nim: Load GGUF model for inference
+  return false
+}
+
+# Unload model from memory
+@bridge("inferenceUnloadModel")
+func unloadModel(modelName string) {
+  # Bridge to Nim: Free model from memory
+}
+
+# Check if model is loaded
+@bridge("inferenceIsModelLoaded")
+func isModelLoaded(modelName string) bool {
+  # Bridge to Nim: Check if model is in memory
+  return false
+}
+
+# =============================================================================
+# Inference Configuration
+# =============================================================================
+
+type InferenceConfig struct {
+  temperature float
+  topP float
+  topK int
+  maxTokens int
+  stopSequences []string
+  seed int
+  repeatPenalty float
+  presencePenalty float
+  frequencyPenalty float
+}
+
+# Create default inference config
+func defaultInferenceConfig() InferenceConfig {
+  return InferenceConfig{
+    temperature: 0.7,
+    topP: 0.9,
+    topK: 40,
+    maxTokens: 512,
+    stopSequences: []string{},
+    seed: -1,
+    repeatPenalty: 1.1,
+    presencePenalty: 0.0,
+    frequencyPenalty: 0.0
+  }
+}
+
+# =============================================================================
+# Chat Inference
+# =============================================================================
+
+# Perform chat inference with messages
+@bridge("inferenceChatSimple")
+func chat(modelName string, messages []ChatMessage) ChatResponse {
+  # Bridge to Nim: Run chat inference
+  return ChatResponse{
+    content: "",
+    model: modelName,
+    finishReason: "stop",
+    tokensUsed: 0
+  }
+}
+
+# Chat with config
+@bridge("inferenceChatWithConfig")
+func chatWithConfig(modelName string, messages []ChatMessage, config InferenceConfig) ChatResponse {
+  # Bridge to Nim: Run chat inference with custom config
+  return ChatResponse{
+    content: "",
+    model: modelName,
+    finishReason: "stop",
+    tokensUsed: 0
+  }
+}
+
+# =============================================================================
+# Completion Inference
+# =============================================================================
+
+# Simple text completion
+@bridge("inferenceComplete")
+func complete(modelName string, prompt string) string {
+  # Bridge to Nim: Simple completion
+  return ""
+}
+
+# Completion with config
+@bridge("inferenceCompleteWithConfig")
+func completeWithConfig(modelName string, prompt string, config InferenceConfig) string {
+  # Bridge to Nim: Completion with config
+  return ""
+}
+
+# =============================================================================
+# Streaming Inference
+# =============================================================================
+
+type StreamToken struct {
+  token string
+  tokenId int
+  logprob float
+  done bool
+}
+
+# Start streaming generation (returns stream handle ID)
+@bridge("inferenceStreamStart")
+func startStream(modelName string, messages []ChatMessage, config InferenceConfig) int {
+  # Bridge to Nim: Start streaming inference, return stream ID
+  return -1
+}
+
+# Get next token from stream
+@bridge("inferenceStreamNext")
+func nextStreamToken(streamId int) StreamToken {
+  # Bridge to Nim: Get next token from stream
+  return StreamToken{
+    token: "",
+    tokenId: 0,
+    logprob: 0.0,
+    done: true
+  }
+}
+
+# Close stream
+@bridge("inferenceStreamClose")
+func closeStream(streamId int) {
+  # Bridge to Nim: Close and cleanup stream
+}
+
+# =============================================================================
+# API Configuration (Ollama, OpenRouter, etc.)
+# =============================================================================
+
+# Set inference endpoint (for Ollama, OpenRouter, etc.)
+@bridge("inferenceSetEndpoint")
+func setEndpoint(url string) {
+  # Bridge to Nim: Set API endpoint
+}
+
+# Set API key for cloud providers
+@bridge("inferenceSetApiKey")
+func setApiKey(key string) {
+  # Bridge to Nim: Set API key
+}
+
+# Get current endpoint
+@bridge("inferenceGetEndpoint")
+func getEndpoint() string {
+  # Bridge to Nim: Get current endpoint
+  return "http://localhost:11434"
+}
+
+# =============================================================================
+# Embeddings
+# =============================================================================
+
+# Generate embeddings for text
+@bridge("inferenceEmbed")
+func embed(modelName string, text string) []float {
+  # Bridge to Nim: Generate embeddings
+  return []float{}
+}
+
+# Batch embeddings
+@bridge("inferenceEmbedBatch")
+func embedBatch(modelName string, texts []string) [][]float {
+  # Bridge to Nim: Generate embeddings for multiple texts
+  return [][]float{}
+}
+
+# =============================================================================
+# Utilities
+# =============================================================================
+
+# Count tokens in text
+@bridge("inferenceCountTokens")
+func countTokens(modelName string, text string) int {
+  # Bridge to Nim: Count tokens
+  return 0
+}
+
+# Truncate text to token limit
+@bridge("inferenceTruncate")
+func truncateToTokens(modelName string, text string, maxTokens int) string {
+  # Bridge to Nim: Truncate text to token limit
+  return text
+}
+
+# Format chat messages as prompt
+@bridge("inferenceFormatPrompt")
+func formatPrompt(modelName string, messages []ChatMessage) string {
+  # Bridge to Nim: Format messages using model's chat template
+  return ""
+}

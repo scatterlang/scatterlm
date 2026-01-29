@@ -1,0 +1,545 @@
+# Scatter Attention Mechanisms
+# Self-attention, multi-head attention, and transformer components
+
+# Note: Imports commented out to avoid circular dependencies and missing modules
+# import stdlib/ml/tensor_ops
+# import stdlib/ml/nn
+# import stdlib/core/math
+# import stdlib/core/random
+
+# For now, we assume these types and functions are available:
+# - Tensor, zeros, clone from tensor_ops
+# - Various math and random functions
+
+# =============================================================================
+# Scaled Dot-Product Attention
+# =============================================================================
+
+type AttentionOutput struct {
+  output Tensor
+  weights Tensor  # Attention weights for visualization
+}
+
+# Scaled dot-product attention: Attention(Q, K, V) = softmax(QK^T / √d_k)V
+func scaledDotProductAttention(query Tensor, key Tensor, value Tensor, mask Tensor) AttentionOutput {
+  # query: [batch, seq_len, d_k]
+  # key: [batch, seq_len, d_k]
+  # value: [batch, seq_len, d_v]
+  # mask: [batch, seq_len, seq_len] (optional)
+
+  d_k := query.shape.dims[2]
+  scale := sqrt(float(d_k))
+
+  # Compute attention scores: Q @ K^T
+  keyTransposed := transpose(key)
+  scores := matmul(query, keyTransposed)  # [batch, seq_len, seq_len]
+
+  # Scale scores
+  scores = scaleByScalar(scores, 1.0 / scale)
+
+  # Apply mask (for causal attention)
+  if mask.shape.size > 0 {
+    scores = applyMask(scores, mask, -1e9)
+  }
+
+  # Apply softmax to get attention weights
+  attentionWeights := softmax(scores)  # [batch, seq_len, seq_len]
+
+  # Compute weighted sum: attention_weights @ V
+  output := matmul(attentionWeights, value)  # [batch, seq_len, d_v]
+
+  return AttentionOutput{
+    output: output,
+    weights: attentionWeights
+  }
+}
+
+# =============================================================================
+# Multi-Head Attention
+# =============================================================================
+
+type MultiHeadAttention struct {
+  numHeads int
+  d_model int
+  d_k int
+  d_v int
+
+  # Linear projections
+  W_q Tensor  # Query projection [d_model, d_model]
+  W_k Tensor  # Key projection
+  W_v Tensor  # Value projection
+  W_o Tensor  # Output projection
+
+  # Biases
+  b_q Tensor
+  b_k Tensor
+  b_v Tensor
+  b_o Tensor
+}
+
+# Create multi-head attention layer
+func multiHeadAttention(d_model int, numHeads int) MultiHeadAttention {
+  if d_model % numHeads != 0 {
+    print("Error: d_model must be divisible by numHeads")
+    return MultiHeadAttention{}
+  }
+
+  d_k := d_model / numHeads
+  d_v := d_model / numHeads
+
+  return MultiHeadAttention{
+    numHeads: numHeads,
+    d_model: d_model,
+    d_k: d_k,
+    d_v: d_v,
+    W_q: xavierInitialize(d_model, d_model),
+    W_k: xavierInitialize(d_model, d_model),
+    W_v: xavierInitialize(d_model, d_model),
+    W_o: xavierInitialize(d_model, d_model),
+    b_q: zeros([]int{d_model}),
+    b_k: zeros([]int{d_model}),
+    b_v: zeros([]int{d_model}),
+    b_o: zeros([]int{d_model})
+  }
+}
+
+# Forward pass for multi-head attention
+func mhaForward(mha MultiHeadAttention, query Tensor, key Tensor, value Tensor, mask Tensor) Tensor {
+  # query, key, value: [batch, seq_len, d_model]
+
+  batchSize := query.shape.dims[0]
+  seqLen := query.shape.dims[1]
+
+  # Linear projections
+  Q := addTensor(matmul(query, mha.W_q), mha.b_q)
+  K := addTensor(matmul(key, mha.W_k), mha.b_k)
+  V := addTensor(matmul(value, mha.W_v), mha.b_v)
+
+  # Split into heads: [batch, seq_len, d_model] -> [batch, num_heads, seq_len, d_k]
+  Q = reshapeForHeads(Q, batchSize, seqLen, mha.numHeads, mha.d_k)
+  K = reshapeForHeads(K, batchSize, seqLen, mha.numHeads, mha.d_k)
+  V = reshapeForHeads(V, batchSize, seqLen, mha.numHeads, mha.d_v)
+
+  # Apply scaled dot-product attention for each head
+  attentionOut := scaledDotProductAttention(Q, K, V, mask)
+
+  # Concatenate heads: [batch, num_heads, seq_len, d_v] -> [batch, seq_len, d_model]
+  concat := concatenateHeads(attentionOut.output, batchSize, seqLen, mha.numHeads, mha.d_v)
+
+  # Final linear projection
+  output := addTensor(matmul(concat, mha.W_o), mha.b_o)
+
+  return output
+}
+
+# =============================================================================
+# Transformer Components
+# =============================================================================
+
+# Transformer encoder layer
+type TransformerEncoderLayer struct {
+  attention MultiHeadAttention
+  feedforward Sequential
+  layerNorm1 BatchNormLayer
+  layerNorm2 BatchNormLayer
+  dropout float
+}
+
+# Create transformer encoder layer
+func transformerEncoderLayer(d_model int, numHeads int, d_ff int, dropout float) TransformerEncoderLayer {
+  # Feed-forward network: d_model -> d_ff -> d_model
+  ffn := sequential()
+  ffn = addLayer(ffn, dense(d_model, d_ff, "relu"))
+  ffn = addLayer(ffn, dropout(dropout))
+  ffn = addLayer(ffn, dense(d_ff, d_model, "linear"))
+
+  return TransformerEncoderLayer{
+    attention: multiHeadAttention(d_model, numHeads),
+    feedforward: ffn,
+    layerNorm1: batchNorm(d_model),
+    layerNorm2: batchNorm(d_model),
+    dropout: dropout
+  }
+}
+
+# Forward pass for encoder layer
+func encoderLayerForward(layer TransformerEncoderLayer, x Tensor, mask Tensor) Tensor {
+  # Self-attention with residual connection
+  attnOut := mhaForward(layer.attention, x, x, x, mask)
+  attnOut = dropoutTensor(attnOut, layer.dropout)
+  x = addTensor(x, attnOut)  # Residual connection
+  x = batchNormForward(layer.layerNorm1, x)
+
+  # Feed-forward with residual connection
+  ffOut := predict(layer.feedforward, x)
+  ffOut = dropoutTensor(ffOut, layer.dropout)
+  x = addTensor(x, ffOut)  # Residual connection
+  x = batchNormForward(layer.layerNorm2, x)
+
+  return x
+}
+
+# Transformer decoder layer
+type TransformerDecoderLayer struct {
+  selfAttention MultiHeadAttention
+  crossAttention MultiHeadAttention
+  feedforward Sequential
+  layerNorm1 BatchNormLayer
+  layerNorm2 BatchNormLayer
+  layerNorm3 BatchNormLayer
+  dropout float
+}
+
+# Create transformer decoder layer
+func transformerDecoderLayer(d_model int, numHeads int, d_ff int, dropout float) TransformerDecoderLayer {
+  ffn := sequential()
+  ffn = addLayer(ffn, dense(d_model, d_ff, "relu"))
+  ffn = addLayer(ffn, dropout(dropout))
+  ffn = addLayer(ffn, dense(d_ff, d_model, "linear"))
+
+  return TransformerDecoderLayer{
+    selfAttention: multiHeadAttention(d_model, numHeads),
+    crossAttention: multiHeadAttention(d_model, numHeads),
+    feedforward: ffn,
+    layerNorm1: batchNorm(d_model),
+    layerNorm2: batchNorm(d_model),
+    layerNorm3: batchNorm(d_model),
+    dropout: dropout
+  }
+}
+
+# Forward pass for decoder layer
+func decoderLayerForward(layer TransformerDecoderLayer, x Tensor, encoderOut Tensor, srcMask Tensor, tgtMask Tensor) Tensor {
+  # Self-attention (masked) with residual
+  selfAttnOut := mhaForward(layer.selfAttention, x, x, x, tgtMask)
+  selfAttnOut = dropoutTensor(selfAttnOut, layer.dropout)
+  x = addTensor(x, selfAttnOut)
+  x = batchNormForward(layer.layerNorm1, x)
+
+  # Cross-attention with residual
+  crossAttnOut := mhaForward(layer.crossAttention, x, encoderOut, encoderOut, srcMask)
+  crossAttnOut = dropoutTensor(crossAttnOut, layer.dropout)
+  x = addTensor(x, crossAttnOut)
+  x = batchNormForward(layer.layerNorm2, x)
+
+  # Feed-forward with residual
+  ffOut := predict(layer.feedforward, x)
+  ffOut = dropoutTensor(ffOut, layer.dropout)
+  x = addTensor(x, ffOut)
+  x = batchNormForward(layer.layerNorm3, x)
+
+  return x
+}
+
+# =============================================================================
+# Positional Encoding
+# =============================================================================
+
+# Create sinusoidal positional encoding
+func positionalEncoding(seqLen int, d_model int) Tensor {
+  pe := zeros([]int{seqLen, d_model})
+
+  pos := 0
+  while pos < seqLen {
+    i := 0
+    while i < d_model {
+      if i % 2 == 0 {
+        # Even indices: sin
+        angle := float(pos) / pow(10000.0, float(i) / float(d_model))
+        pe.data[pos * d_model + i] = sin(angle)
+      } else {
+        # Odd indices: cos
+        angle := float(pos) / pow(10000.0, float(i - 1) / float(d_model))
+        pe.data[pos * d_model + i] = cos(angle)
+      }
+      i = i + 1
+    }
+    pos = pos + 1
+  }
+
+  return pe
+}
+
+# Learned positional embeddings
+func learnedPositionalEmbedding(maxSeqLen int, d_model int) Tensor {
+  # Initialize with Xavier
+  return xavierInitialize(maxSeqLen, d_model)
+}
+
+# =============================================================================
+# Attention Masks
+# =============================================================================
+
+# Create causal mask (for decoder self-attention)
+func causalMask(seqLen int) Tensor {
+  # Lower triangular matrix: can attend to past tokens only
+  mask := zeros([]int{seqLen, seqLen})
+
+  i := 0
+  while i < seqLen {
+    j := 0
+    while j <= i {
+      mask.data[i * seqLen + j] = 1.0
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return mask
+}
+
+# Create padding mask
+func paddingMask(seq Tensor, padToken int) Tensor {
+  # Mark padding tokens
+  seqLen := seq.shape.dims[0]
+  mask := ones([]int{seqLen})
+
+  i := 0
+  while i < seqLen {
+    if int(seq.data[i]) == padToken {
+      mask.data[i] = 0.0
+    }
+    i = i + 1
+  }
+
+  return mask
+}
+
+# =============================================================================
+# Attention Variants
+# =============================================================================
+
+# Local attention (sliding window)
+func localAttention(query Tensor, key Tensor, value Tensor, windowSize int) AttentionOutput {
+  # Only attend to tokens within a window
+  seqLen := query.shape.dims[1]
+
+  # Create local mask
+  mask := zeros([]int{seqLen, seqLen})
+  i := 0
+  while i < seqLen {
+    start := max(0, i - windowSize)
+    end := min(seqLen, i + windowSize + 1)
+
+    j := start
+    while j < end {
+      mask.data[i * seqLen + j] = 1.0
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  return scaledDotProductAttention(query, key, value, mask)
+}
+
+# Sparse attention (Longformer-style)
+func sparseAttention(query Tensor, key Tensor, value Tensor, blockSize int) AttentionOutput {
+  # Combine local and global attention
+  # Global: attend to all tokens
+  # Local: attend to nearby tokens
+
+  seqLen := query.shape.dims[1]
+  mask := zeros([]int{seqLen, seqLen})
+
+  # Local attention pattern
+  i := 0
+  while i < seqLen {
+    j := max(0, i - blockSize)
+    while j < min(seqLen, i + blockSize + 1) {
+      mask.data[i * seqLen + j] = 1.0
+      j = j + 1
+    }
+    i = i + 1
+  }
+
+  # Global tokens (first and last)
+  i = 0
+  while i < seqLen {
+    mask.data[i] = 1.0  # First token
+    mask.data[i * seqLen + seqLen - 1] = 1.0  # Last token
+    i = i + 1
+  }
+
+  return scaledDotProductAttention(query, key, value, mask)
+}
+
+# Cross-attention (for encoder-decoder)
+func crossAttention(query Tensor, encoderOutput Tensor, mask Tensor) AttentionOutput {
+  # Query from decoder, Key/Value from encoder
+  return scaledDotProductAttention(query, encoderOutput, encoderOutput, mask)
+}
+
+# =============================================================================
+# Efficient Attention (Linear Complexity)
+# =============================================================================
+
+# Linear attention (Performer-style)
+func linearAttention(query Tensor, key Tensor, value Tensor) AttentionOutput {
+  # Use kernel trick to approximate softmax attention in O(N) instead of O(N²)
+  # φ(Q) @ (φ(K)^T @ V) instead of softmax(QK^T) @ V
+
+  # Apply feature map φ (ReLU for simplicity)
+  Q_prime := reluTensor(query)
+  K_prime := reluTensor(key)
+
+  # Compute K^T @ V first (d_k x d_v)
+  K_prime_T := transpose(K_prime)
+  KV := matmul(K_prime_T, value)
+
+  # Then Q @ (K^T @ V)
+  output := matmul(Q_prime, KV)
+
+  # Normalize
+  K_sum := sumAlongDim(K_prime, 1)  # Sum over sequence
+  denominator := matmul(Q_prime, transpose(K_sum))
+  output = divideTensors(output, denominator)
+
+  return AttentionOutput{
+    output: output,
+    weights: zeros([]int{1})  # Not computed for linear attention
+  }
+}
+
+# =============================================================================
+# Distributed Attention
+# =============================================================================
+
+# Distribute attention computation across nodes
+@scopes:distributed
+@parallel
+func distributedAttention(query Tensor, key Tensor, value Tensor, shardId int, numShards int) Tensor {
+  # Shard sequence dimension
+  seqLen := query.shape.dims[1]
+  shardSize := seqLen / numShards
+
+  startIdx := shardId * shardSize
+  endIdx := startIdx + shardSize
+
+  # Extract shard
+  queryShard := sliceTensor(query, startIdx, endIdx, 1)
+  keyShard := sliceTensor(key, startIdx, endIdx, 1)
+  valueShard := sliceTensor(value, startIdx, endIdx, 1)
+
+  # Compute attention on shard
+  attnOut := scaledDotProductAttention(queryShard, keyShard, valueShard, zeros([]int{0}))
+
+  return attnOut.output
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+func reshapeForHeads(t Tensor, batch int, seqLen int, numHeads int, headDim int) Tensor {
+  # [batch, seq_len, d_model] -> [batch, num_heads, seq_len, head_dim]
+  # Simplified: would need proper tensor reshape
+  return t
+}
+
+func concatenateHeads(t Tensor, batch int, seqLen int, numHeads int, headDim int) Tensor {
+  # [batch, num_heads, seq_len, head_dim] -> [batch, seq_len, d_model]
+  return t
+}
+
+func applyMask(scores Tensor, mask Tensor, maskValue float) Tensor {
+  result := clone(scores)
+
+  i := 0
+  while i < scores.shape.size {
+    if mask.data[i] == 0.0 {
+      result.data[i] = maskValue
+    }
+    i = i + 1
+  }
+
+  return result
+}
+
+func scaleByScalar(t Tensor, scale float) Tensor {
+  result := clone(t)
+
+  i := 0
+  while i < t.shape.size {
+    result.data[i] = t.data[i] * scale
+    i = i + 1
+  }
+
+  return result
+}
+
+func dropoutTensor(t Tensor, rate float) Tensor {
+  mask := dropoutMask(t.shape.size, rate)
+  return mulTensorFloat(t, mask)
+}
+
+func xavierInitialize(rows int, cols int) Tensor {
+  limit := sqrt(6.0 / float(rows + cols))
+  t := zeros([]int{rows, cols})
+
+  i := 0
+  while i < t.shape.size {
+    t.data[i] = randomUniform(-limit, limit)
+    i = i + 1
+  }
+
+  return t
+}
+
+func min(a int, b int) int {
+  if a < b {
+    return a
+  }
+  return b
+}
+
+func max(a int, b int) int {
+  if a > b {
+    return a
+  }
+  return b
+}
+
+func float(n int) float {
+  return 0.0
+}
+
+func int(x float) int {
+  return 0
+}
+
+# =============================================================================
+# Example Usage
+# =============================================================================
+
+func exampleAttention() {
+  print("=== Attention Mechanisms Example ===\n")
+
+  batchSize := 2
+  seqLen := 10
+  d_model := 512
+  numHeads := 8
+
+  # Create random input
+  x := zeros([]int{batchSize, seqLen, d_model})
+
+  # Create multi-head attention
+  mha := multiHeadAttention(d_model, numHeads)
+  print("Created multi-head attention:")
+  print("  d_model:", d_model)
+  print("  num_heads:", numHeads)
+  print("  d_k:", mha.d_k)
+
+  # Forward pass
+  output := mhaForward(mha, x, x, x, zeros([]int{0}))
+  print("\nAttention output shape:", shapeStr(output))
+
+  # Create positional encoding
+  pe := positionalEncoding(seqLen, d_model)
+  print("\nPositional encoding shape:", shapeStr(pe))
+
+  # Create transformer layer
+  layer := transformerEncoderLayer(d_model, numHeads, 2048, 0.1)
+  print("\n✓ Transformer encoder layer created")
+
+  print("\n=== Example complete ===")
+}

@@ -1,0 +1,323 @@
+# BLAS Bridge for ScatterLLM
+# Provides high-performance matrix operations through bridge to Nim BLAS libraries
+# Falls back to pure Scatter implementation if BLAS not available
+
+# =============================================================================
+# Configuration
+# =============================================================================
+
+# Check if BLAS is available at runtime
+# This will be set by the Nim runtime based on available libraries
+var blasAvailable bool = false
+
+# Performance counters
+var matmulCount int = 0
+var blasCallCount int = 0
+var fallbackCount int = 0
+
+# =============================================================================
+# Core BLAS Operations (Bridge to Nim Runtime)
+# =============================================================================
+
+# Matrix-Vector Multiplication (BLAS Level 2: SGEMV)
+# Computes: y = alpha * A * x + beta * y
+# where A is [m x n], x is [n], y is [m]
+@bridge("blas_sgemv")
+func blasMatVec(
+    m int,              # Rows of matrix A
+    n int,              # Columns of matrix A
+    alpha float,        # Scalar multiplier for A*x
+    A []float,          # Matrix [m x n] in row-major order
+    x []float,          # Input vector [n]
+    beta float,         # Scalar multiplier for y
+    y []float           # Output vector [m] (in/out)
+) []float {
+    # This is a bridge function - actual implementation in src/runtime/blas.nim
+    # Will call BLAS SGEMV if available, otherwise fallback
+    return y
+}
+
+# Matrix-Matrix Multiplication (BLAS Level 3: SGEMM)
+# Computes: C = alpha * A * B + beta * C
+# where A is [m x k], B is [k x n], C is [m x n]
+@bridge("blas_sgemm")
+func blasMatMul(
+    m int,              # Rows of A and C
+    n int,              # Columns of B and C
+    k int,              # Columns of A, rows of B
+    alpha float,        # Scalar multiplier for A*B
+    A []float,          # Matrix A [m x k]
+    B []float,          # Matrix B [k x n]
+    beta float,         # Scalar multiplier for C
+    C []float           # Matrix C [m x n] (in/out)
+) []float {
+    # Bridge function - implemented in Nim runtime
+    return C
+}
+
+# Dot Product (BLAS Level 1: SDOT)
+# Computes: result = x · y = sum(x[i] * y[i])
+@bridge("blas_sdot")
+func blasDot(
+    n int,              # Vector length
+    x []float,          # Vector x [n]
+    y []float           # Vector y [n]
+) float {
+    # Bridge function - implemented in Nim runtime
+    return 0.0
+}
+
+# Vector Addition (BLAS Level 1: SAXPY)
+# Computes: y = alpha * x + y
+@bridge("blas_saxpy")
+func blasVecAdd(
+    n int,              # Vector length
+    alpha float,        # Scalar multiplier
+    x []float,          # Vector x [n]
+    y []float           # Vector y [n] (in/out)
+) []float {
+    # Bridge function - implemented in Nim runtime
+    return y
+}
+
+# =============================================================================
+# High-Level Wrappers (Used by ScatterLLM)
+# =============================================================================
+
+# Optimized matrix-vector multiplication
+# Uses BLAS if available, otherwise pure Scatter implementation
+func optimizedMatVec(vec []float, mat []float, m int, n int) []float {
+    matmulCount = matmulCount + 1
+
+    if blasAvailable {
+        # Use BLAS SGEMV
+        blasCallCount = blasCallCount + 1
+
+        # Allocate output vector
+        result := make([]float, n)
+
+        # Call BLAS: result = 1.0 * mat * vec + 0.0 * result
+        result = blasMatVec(m, n, 1.0, mat, vec, 0.0, result)
+
+        return result
+    }
+
+    # Fallback to pure Scatter implementation
+    fallbackCount = fallbackCount + 1
+    return pureScatterMatVec(vec, mat, m, n)
+}
+
+# Optimized dot product
+# Uses BLAS if available, otherwise pure Scatter implementation
+func optimizedDot(a []float, b []float) float {
+    if blasAvailable {
+        blasCallCount = blasCallCount + 1
+        return blasDot(len(a), a, b)
+    }
+
+    # Fallback
+    fallbackCount = fallbackCount + 1
+    return pureScatterDot(a, b)
+}
+
+# Optimized vector addition
+# Uses BLAS if available, otherwise pure Scatter implementation
+func optimizedVecAdd(a []float, b []float) []float {
+    if blasAvailable {
+        blasCallCount = blasCallCount + 1
+
+        # Copy b to result (BLAS SAXPY modifies second argument)
+        result := make([]float, len(b))
+        i := 0
+        while i < len(b) {
+            result[i] = b[i]
+            i = i + 1
+        }
+
+        # result = 1.0 * a + result
+        result = blasVecAdd(len(a), 1.0, a, result)
+        return result
+    }
+
+    # Fallback
+    fallbackCount = fallbackCount + 1
+    return pureScatterVecAdd(a, b)
+}
+
+# =============================================================================
+# Pure Scatter Fallback Implementations
+# =============================================================================
+
+# Matrix-vector multiplication (pure Scatter)
+func pureScatterMatVec(vec []float, mat []float, m int, n int) []float {
+    result := make([]float, n)
+
+    j := 0
+    while j < n {
+        sum := 0.0
+        i := 0
+        while i < m {
+            sum = sum + vec[i] * mat[i * n + j]
+            i = i + 1
+        }
+        result[j] = sum
+        j = j + 1
+    }
+
+    return result
+}
+
+# Dot product (pure Scatter)
+func pureScatterDot(a []float, b []float) float {
+    sum := 0.0
+    i := 0
+    while i < len(a) {
+        sum = sum + a[i] * b[i]
+        i = i + 1
+    }
+    return sum
+}
+
+# Vector addition (pure Scatter)
+func pureScatterVecAdd(a []float, b []float) []float {
+    result := make([]float, len(a))
+    i := 0
+    while i < len(a) {
+        result[i] = a[i] + b[i]
+        i = i + 1
+    }
+    return result
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+# Allocate zeroed array
+func make(arr []float, size int) []float {
+    result := []float{}
+    i := 0
+    while i < size {
+        result = append(result, 0.0)
+        i = i + 1
+    }
+    return result
+}
+
+# Initialize BLAS (called by runtime)
+@bridge("blas_init")
+func initBLAS() bool {
+    # Bridge function - checks if BLAS libraries are available
+    # Sets blasAvailable flag
+    # Returns true if BLAS initialized successfully
+    return false
+}
+
+# Get BLAS information
+func getBlasInfo() string {
+    if blasAvailable {
+        return "BLAS: Available (using optimized operations)"
+    }
+    return "BLAS: Not available (using pure Scatter fallback)"
+}
+
+# Get performance statistics
+func getBlasStats() {
+    print("=== BLAS Performance Statistics ===")
+    print("Total matmul calls: " + intToString(matmulCount))
+    print("BLAS calls: " + intToString(blasCallCount))
+    print("Fallback calls: " + intToString(fallbackCount))
+
+    if matmulCount > 0 {
+        blasPercent := (blasCallCount * 100) / matmulCount
+        print("BLAS usage: " + intToString(blasPercent) + "%")
+    }
+
+    print("===================================")
+}
+
+# Reset performance counters
+func resetBlasStats() {
+    matmulCount = 0
+    blasCallCount = 0
+    fallbackCount = 0
+}
+
+# =============================================================================
+# Advanced Operations (for future optimization)
+# =============================================================================
+
+# Batch matrix-vector multiplication
+# Process multiple vectors with same matrix (more efficient)
+func batchMatVec(vecs [][]float, mat []float, m int, n int) [][]float {
+    results := [][]float{}
+
+    i := 0
+    while i < len(vecs) {
+        result := optimizedMatVec(vecs[i], mat, m, n)
+        results = append(results, result)
+        i = i + 1
+    }
+
+    return results
+}
+
+# Matrix transpose
+func transpose(mat []float, rows int, cols int) []float {
+    result := make([]float, rows * cols)
+
+    i := 0
+    while i < rows {
+        j := 0
+        while j < cols {
+            result[j * rows + i] = mat[i * cols + j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    return result
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+func intToString(n int) string {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n < 10 { return "3-9" }
+    if n < 100 { return "10-99" }
+    if n < 1000 { return "100-999" }
+    return "1000+"
+}
+
+# =============================================================================
+# @bridge Annotation
+# =============================================================================
+# The @bridge annotation tells the Scatter compiler that this function
+# is implemented in the Nim runtime rather than being transpiled.
+# The string parameter is the Nim function name to call.
+#
+# Example implementation in Nim (src/runtime/blas.nim):
+#
+# proc blas_sgemv(m, n: int, alpha: float, A, x: seq[float],
+#                 beta: float, y: seq[float]): seq[float] =
+#   # Check if BLAS is available
+#   when defined(blas):
+#     # Use BLAS SGEMV
+#     var result = y
+#     sgemv('N', m, n, alpha, A, x, beta, result)
+#     return result
+#   else:
+#     # Fallback to pure Nim implementation
+#     var result = newSeq[float](m)
+#     for i in 0..<m:
+#       var sum = 0.0
+#       for j in 0..<n:
+#         sum += A[i*n + j] * x[j]
+#       result[i] = alpha * sum + beta * y[i]
+#     return result
+#
+# =============================================================================

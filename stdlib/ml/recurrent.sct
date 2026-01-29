@@ -1,0 +1,603 @@
+# Scatter Recurrent Neural Networks
+# LSTM, GRU, and vanilla RNN layers for sequence modeling
+
+# Note: Imports commented out to avoid missing module errors
+# import stdlib/ml/tensor_ops
+# import stdlib/ml/nn
+# import stdlib/core/math
+# import stdlib/core/random
+# For now, we assume these types are available: Tensor, zeros, etc.
+
+# =============================================================================
+# Vanilla RNN
+# =============================================================================
+
+type RNNCell struct {
+  inputSize int
+  hiddenSize int
+
+  # Weights
+  W_ih Tensor  # Input to hidden [input_size, hidden_size]
+  W_hh Tensor  # Hidden to hidden [hidden_size, hidden_size]
+  b_h Tensor   # Bias [hidden_size]
+
+  activation string  # "tanh" or "relu"
+}
+
+# Create RNN cell
+func rnnCell(inputSize int, hiddenSize int, activation string) RNNCell {
+  return RNNCell{
+    inputSize: inputSize,
+    hiddenSize: hiddenSize,
+    W_ih: xavierUniformTensor(inputSize, hiddenSize),
+    W_hh: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_h: zeros([]int{hiddenSize}),
+    activation: activation
+  }
+}
+
+# RNN forward step: h_t = tanh(W_ih @ x_t + W_hh @ h_{t-1} + b_h)
+func rnnForward(cell RNNCell, x Tensor, h_prev Tensor) Tensor {
+  # x: [batch, input_size]
+  # h_prev: [batch, hidden_size]
+
+  # Compute input contribution
+  ih := matmul(x, cell.W_ih)
+
+  # Compute hidden contribution
+  hh := matmul(h_prev, cell.W_hh)
+
+  # Combine and add bias
+  combined := addTensor(ih, hh)
+  combined = addTensor(combined, cell.b_h)
+
+  # Apply activation
+  if cell.activation == "tanh" {
+    return tanhTensor(combined)
+  } else {
+    return reluTensor(combined)
+  }
+}
+
+# =============================================================================
+# LSTM (Long Short-Term Memory)
+# =============================================================================
+
+type LSTMCell struct {
+  inputSize int
+  hiddenSize int
+
+  # Forget gate
+  W_if Tensor
+  W_hf Tensor
+  b_f Tensor
+
+  # Input gate
+  W_ii Tensor
+  W_hi Tensor
+  b_i Tensor
+
+  # Cell gate
+  W_ig Tensor
+  W_hg Tensor
+  b_g Tensor
+
+  # Output gate
+  W_io Tensor
+  W_ho Tensor
+  b_o Tensor
+}
+
+type LSTMState struct {
+  h Tensor  # Hidden state [batch, hidden_size]
+  c Tensor  # Cell state [batch, hidden_size]
+}
+
+# Create LSTM cell
+func lstmCell(inputSize int, hiddenSize int) LSTMCell {
+  return LSTMCell{
+    inputSize: inputSize,
+    hiddenSize: hiddenSize,
+
+    # Forget gate
+    W_if: xavierUniformTensor(inputSize, hiddenSize),
+    W_hf: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_f: ones([]int{hiddenSize}),  # Initialize to 1 (forget bias trick)
+
+    # Input gate
+    W_ii: xavierUniformTensor(inputSize, hiddenSize),
+    W_hi: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_i: zeros([]int{hiddenSize}),
+
+    # Cell gate
+    W_ig: xavierUniformTensor(inputSize, hiddenSize),
+    W_hg: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_g: zeros([]int{hiddenSize}),
+
+    # Output gate
+    W_io: xavierUniformTensor(inputSize, hiddenSize),
+    W_ho: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_o: zeros([]int{hiddenSize})
+  }
+}
+
+# LSTM forward step
+func lstmForward(cell LSTMCell, x Tensor, state LSTMState) LSTMState {
+  # x: [batch, input_size]
+  # state.h: [batch, hidden_size] (previous hidden state)
+  # state.c: [batch, hidden_size] (previous cell state)
+
+  # Forget gate: f_t = σ(W_if @ x_t + W_hf @ h_{t-1} + b_f)
+  f := addTensor(matmul(x, cell.W_if), matmul(state.h, cell.W_hf))
+  f = addTensor(f, cell.b_f)
+  f = sigmoidTensor(f)
+
+  # Input gate: i_t = σ(W_ii @ x_t + W_hi @ h_{t-1} + b_i)
+  i := addTensor(matmul(x, cell.W_ii), matmul(state.h, cell.W_hi))
+  i = addTensor(i, cell.b_i)
+  i = sigmoidTensor(i)
+
+  # Cell gate: g_t = tanh(W_ig @ x_t + W_hg @ h_{t-1} + b_g)
+  g := addTensor(matmul(x, cell.W_ig), matmul(state.h, cell.W_hg))
+  g = addTensor(g, cell.b_g)
+  g = tanhTensor(g)
+
+  # Output gate: o_t = σ(W_io @ x_t + W_ho @ h_{t-1} + b_o)
+  o := addTensor(matmul(x, cell.W_io), matmul(state.h, cell.W_ho))
+  o = addTensor(o, cell.b_o)
+  o = sigmoidTensor(o)
+
+  # Update cell state: c_t = f_t ⊙ c_{t-1} + i_t ⊙ g_t
+  c := addTensor(mulTensor(f, state.c), mulTensor(i, g))
+
+  # Update hidden state: h_t = o_t ⊙ tanh(c_t)
+  h := mulTensor(o, tanhTensor(c))
+
+  return LSTMState{h: h, c: c}
+}
+
+# =============================================================================
+# GRU (Gated Recurrent Unit)
+# =============================================================================
+
+type GRUCell struct {
+  inputSize int
+  hiddenSize int
+
+  # Reset gate
+  W_ir Tensor
+  W_hr Tensor
+  b_r Tensor
+
+  # Update gate
+  W_iz Tensor
+  W_hz Tensor
+  b_z Tensor
+
+  # New gate
+  W_in Tensor
+  W_hn Tensor
+  b_n Tensor
+}
+
+# Create GRU cell
+func gruCell(inputSize int, hiddenSize int) GRUCell {
+  return GRUCell{
+    inputSize: inputSize,
+    hiddenSize: hiddenSize,
+
+    # Reset gate
+    W_ir: xavierUniformTensor(inputSize, hiddenSize),
+    W_hr: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_r: zeros([]int{hiddenSize}),
+
+    # Update gate
+    W_iz: xavierUniformTensor(inputSize, hiddenSize),
+    W_hz: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_z: zeros([]int{hiddenSize}),
+
+    # New gate
+    W_in: xavierUniformTensor(inputSize, hiddenSize),
+    W_hn: xavierUniformTensor(hiddenSize, hiddenSize),
+    b_n: zeros([]int{hiddenSize})
+  }
+}
+
+# GRU forward step
+func gruForward(cell GRUCell, x Tensor, h_prev Tensor) Tensor {
+  # x: [batch, input_size]
+  # h_prev: [batch, hidden_size]
+
+  # Reset gate: r_t = σ(W_ir @ x_t + W_hr @ h_{t-1} + b_r)
+  r := addTensor(matmul(x, cell.W_ir), matmul(h_prev, cell.W_hr))
+  r = addTensor(r, cell.b_r)
+  r = sigmoidTensor(r)
+
+  # Update gate: z_t = σ(W_iz @ x_t + W_hz @ h_{t-1} + b_z)
+  z := addTensor(matmul(x, cell.W_iz), matmul(h_prev, cell.W_hz))
+  z = addTensor(z, cell.b_z)
+  z = sigmoidTensor(z)
+
+  # New gate: n_t = tanh(W_in @ x_t + r_t ⊙ (W_hn @ h_{t-1}) + b_n)
+  n := addTensor(matmul(x, cell.W_in), matmul(mulTensor(r, h_prev), cell.W_hn))
+  n = addTensor(n, cell.b_n)
+  n = tanhTensor(n)
+
+  # Update hidden state: h_t = (1 - z_t) ⊙ n_t + z_t ⊙ h_{t-1}
+  oneMinusZ := subtractFromOne(z)
+  h := addTensor(mulTensor(oneMinusZ, n), mulTensor(z, h_prev))
+
+  return h
+}
+
+# =============================================================================
+# RNN Layers (Process Sequences)
+# =============================================================================
+
+type RNNLayer struct {
+  cell RNNCell
+  bidirectional bool
+  returnSequences bool
+}
+
+# Create RNN layer
+func rnnLayer(inputSize int, hiddenSize int, activation string, bidirectional bool) RNNLayer {
+  return RNNLayer{
+    cell: rnnCell(inputSize, hiddenSize, activation),
+    bidirectional: bidirectional,
+    returnSequences: true
+  }
+}
+
+# Forward pass through sequence
+func rnnLayerForward(layer RNNLayer, input Tensor) Tensor {
+  # input: [batch, seq_len, input_size]
+
+  batchSize := input.shape.dims[0]
+  seqLen := input.shape.dims[1]
+  hiddenSize := layer.cell.hiddenSize
+
+  # Initialize hidden state
+  h := zeros([]int{batchSize, hiddenSize})
+
+  # Output storage
+  outputs := []Tensor{}
+
+  # Forward through sequence
+  t := 0
+  while t < seqLen {
+    x_t := sliceTensor(input, t, t + 1, 1)  # Extract timestep
+    h = rnnForward(layer.cell, x_t, h)
+    outputs = append(outputs, h)
+    t = t + 1
+  }
+
+  if layer.returnSequences {
+    # Return all timesteps: [batch, seq_len, hidden_size]
+    return stackTensors(outputs, 1)
+  } else {
+    # Return last timestep only: [batch, hidden_size]
+    return outputs[seqLen - 1]
+  }
+}
+
+# LSTM Layer
+type LSTMLayer struct {
+  cell LSTMCell
+  bidirectional bool
+  returnSequences bool
+}
+
+# Create LSTM layer
+func lstmLayer(inputSize int, hiddenSize int, bidirectional bool) LSTMLayer {
+  return LSTMLayer{
+    cell: lstmCell(inputSize, hiddenSize),
+    bidirectional: bidirectional,
+    returnSequences: true
+  }
+}
+
+# Forward pass through sequence
+func lstmLayerForward(layer LSTMLayer, input Tensor) Tensor {
+  # input: [batch, seq_len, input_size]
+
+  batchSize := input.shape.dims[0]
+  seqLen := input.shape.dims[1]
+  hiddenSize := layer.cell.hiddenSize
+
+  # Initialize state
+  state := LSTMState{
+    h: zeros([]int{batchSize, hiddenSize}),
+    c: zeros([]int{batchSize, hiddenSize})
+  }
+
+  # Output storage
+  outputs := []Tensor{}
+
+  # Forward through sequence
+  t := 0
+  while t < seqLen {
+    x_t := sliceTensor(input, t, t + 1, 1)
+    state = lstmForward(layer.cell, x_t, state)
+    outputs = append(outputs, state.h)
+    t = t + 1
+  }
+
+  if layer.returnSequences {
+    return stackTensors(outputs, 1)
+  } else {
+    return outputs[seqLen - 1]
+  }
+}
+
+# GRU Layer
+type GRULayer struct {
+  cell GRUCell
+  bidirectional bool
+  returnSequences bool
+}
+
+# Create GRU layer
+func gruLayer(inputSize int, hiddenSize int, bidirectional bool) GRULayer {
+  return GRULayer{
+    cell: gruCell(inputSize, hiddenSize),
+    bidirectional: bidirectional,
+    returnSequences: true
+  }
+}
+
+# Forward pass through sequence
+func gruLayerForward(layer GRULayer, input Tensor) Tensor {
+  # input: [batch, seq_len, input_size]
+
+  batchSize := input.shape.dims[0]
+  seqLen := input.shape.dims[1]
+  hiddenSize := layer.cell.hiddenSize
+
+  # Initialize hidden state
+  h := zeros([]int{batchSize, hiddenSize})
+
+  # Output storage
+  outputs := []Tensor{}
+
+  # Forward through sequence
+  t := 0
+  while t < seqLen {
+    x_t := sliceTensor(input, t, t + 1, 1)
+    h = gruForward(layer.cell, x_t, h)
+    outputs = append(outputs, h)
+    t = t + 1
+  }
+
+  if layer.returnSequences {
+    return stackTensors(outputs, 1)
+  } else {
+    return outputs[seqLen - 1]
+  }
+}
+
+# =============================================================================
+# Bidirectional RNN
+# =============================================================================
+
+# Result type for bidirectional LSTM (tuple returns not supported)
+type BidirectionalLSTMResult struct {
+  forward LSTMLayer
+  backward LSTMLayer
+}
+
+# Bidirectional LSTM
+func bidirectionalLSTM(inputSize int, hiddenSize int) BidirectionalLSTMResult {
+  forward := lstmLayer(inputSize, hiddenSize, false)
+  backward := lstmLayer(inputSize, hiddenSize, false)
+
+  return BidirectionalLSTMResult{forward: forward, backward: backward}
+}
+
+# Forward pass for bidirectional
+func bidirectionalForward(forward LSTMLayer, backward LSTMLayer, input Tensor) Tensor {
+  # Forward direction
+  forwardOut := lstmLayerForward(forward, input)
+
+  # Backward direction (reverse input)
+  reversedInput := reverseTensor(input, 1)  # Reverse time dimension
+  backwardOut := lstmLayerForward(backward, reversedInput)
+  backwardOut = reverseTensor(backwardOut, 1)  # Reverse back
+
+  # Concatenate: [batch, seq_len, 2 * hidden_size]
+  return concatenateTensors(forwardOut, backwardOut, 2)
+}
+
+# =============================================================================
+# Sequence-to-Sequence Models
+# =============================================================================
+
+type Seq2SeqEncoder struct {
+  lstm LSTMLayer
+  numLayers int
+}
+
+type Seq2SeqDecoder struct {
+  lstm LSTMLayer
+  attention bool
+  numLayers int
+}
+
+# Create encoder
+func seq2seqEncoder(inputSize int, hiddenSize int, numLayers int) Seq2SeqEncoder {
+  return Seq2SeqEncoder{
+    lstm: lstmLayer(inputSize, hiddenSize, false),
+    numLayers: numLayers
+  }
+}
+
+# Create decoder
+func seq2seqDecoder(inputSize int, hiddenSize int, numLayers int, attention bool) Seq2SeqDecoder {
+  return Seq2SeqDecoder{
+    lstm: lstmLayer(inputSize, hiddenSize, false),
+    attention: attention,
+    numLayers: numLayers
+  }
+}
+
+# Result type for encoder forward (tuple returns not supported)
+type EncoderForwardResult struct {
+  output Tensor
+  finalState LSTMState
+}
+
+# Encoder forward
+func encoderForward(encoder Seq2SeqEncoder, input Tensor) EncoderForwardResult {
+  # Process entire input sequence
+  output := lstmLayerForward(encoder.lstm, input)
+
+  # Return final state as context
+  finalState := LSTMState{
+    h: sliceTensor(output, -1, -1, 1),
+    c: zeros([]int{1})  # Would need to track cell state
+  }
+
+  return EncoderForwardResult{output: output, finalState: finalState}
+}
+
+# Result type for decoder forward (tuple returns not supported)
+type DecoderForwardResult struct {
+  output Tensor
+  newState LSTMState
+}
+
+# Decoder forward (one step)
+func decoderForward(decoder Seq2SeqDecoder, input Tensor, state LSTMState, encoderOutputs Tensor) DecoderForwardResult {
+  # Process single timestep
+  newState := lstmForward(decoder.lstm.cell, input, state)
+
+  # Apply attention if enabled
+  if decoder.attention {
+    # Compute attention over encoder outputs
+    # attnOutput = attention(newState.h, encoderOutputs)
+    # newState.h = attnOutput
+  }
+
+  return DecoderForwardResult{output: newState.h, newState: newState}
+}
+
+# =============================================================================
+# Distributed RNN
+# =============================================================================
+
+# Distribute RNN computation across nodes
+@scopes:distributed
+@parallel
+func distributedLSTM(input Tensor, hiddenSize int, shardId int, numShards int) Tensor {
+  # Shard the sequence dimension
+  seqLen := input.shape.dims[1]
+  shardSize := seqLen / numShards
+
+  startIdx := shardId * shardSize
+  endIdx := startIdx + shardSize
+
+  # Extract shard
+  inputShard := sliceTensor(input, startIdx, endIdx, 1)
+
+  # Create LSTM layer
+  layer := lstmLayer(input.shape.dims[2], hiddenSize, false)
+
+  # Process shard
+  output := lstmLayerForward(layer, inputShard)
+
+  return output
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+func xavierUniformTensor(rows int, cols int) Tensor {
+  limit := sqrt(6.0 / float(rows + cols))
+  t := zeros([]int{rows, cols})
+
+  i := 0
+  while i < t.shape.size {
+    t.data[i] = randomUniform(-limit, limit)
+    i = i + 1
+  }
+
+  return t
+}
+
+func stackTensors(tensors []Tensor, dim int) Tensor {
+  # Stack tensors along dimension
+  # Simplified: would need proper implementation
+  if len(tensors) == 0 {
+    return zeros([]int{1})
+  }
+  return tensors[0]
+}
+
+func reverseTensor(t Tensor, dim int) Tensor {
+  # Reverse tensor along dimension
+  # Simplified implementation
+  return t
+}
+
+func concatenateTensors(a Tensor, b Tensor, dim int) Tensor {
+  # Concatenate along dimension
+  return a
+}
+
+func subtractFromOne(t Tensor) Tensor {
+  result := clone(t)
+  i := 0
+  while i < t.shape.size {
+    result.data[i] = 1.0 - t.data[i]
+    i = i + 1
+  }
+  return result
+}
+
+func float(n int) float {
+  return 0.0
+}
+
+# =============================================================================
+# Example Usage
+# =============================================================================
+
+func exampleRNN() {
+  print("=== Recurrent Neural Networks Example ===\n")
+
+  batchSize := 2
+  seqLen := 20
+  inputSize := 100
+  hiddenSize := 256
+
+  # Create input sequence
+  input := zeros([]int{batchSize, seqLen, inputSize})
+
+  # Create LSTM layer
+  lstm := lstmLayer(inputSize, hiddenSize, false)
+  print("Created LSTM layer:")
+  print("  Input size: " + toString(inputSize))
+  print("  Hidden size: " + toString(hiddenSize))
+
+  # Forward pass
+  output := lstmLayerForward(lstm, input)
+  print("\nLSTM output shape: " + shapeStr(output))
+
+  # Create GRU layer
+  gru := gruLayer(inputSize, hiddenSize, false)
+  print("\nCreated GRU layer:")
+  print("  Input size: " + toString(inputSize))
+  print("  Hidden size: " + toString(hiddenSize))
+
+  # Forward pass
+  gruOutput := gruLayerForward(gru, input)
+  print("GRU output shape: " + shapeStr(gruOutput))
+
+  # Bidirectional LSTM
+  biResult := bidirectionalLSTM(inputSize, hiddenSize / 2)
+  biOutput := bidirectionalForward(biResult.forward, biResult.backward, input)
+  print("\nBidirectional LSTM output shape: " + shapeStr(biOutput))
+
+  print("\n✓ RNN example complete")
+}

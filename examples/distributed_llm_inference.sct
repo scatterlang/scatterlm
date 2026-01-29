@@ -1,0 +1,274 @@
+# Distributed LLM Inference with Model Sharding
+#
+# This example demonstrates how to use @model_shard to distribute
+# a large language model across multiple nodes with different capabilities.
+#
+# Architecture:
+#   - Cloud node (4GB):  Embedding + Layers 0-7
+#   - Edge node (2GB):   Layers 8-15
+#   - Device node (2GB): Layers 16-21 + Output
+
+import model
+import runtime
+
+# =============================================================================
+# Model Configuration
+# =============================================================================
+
+type LLMConfig struct {
+  modelPath string
+  maxSeqLen int
+  temperature float
+  topK int
+}
+
+func defaultConfig() LLMConfig {
+  return LLMConfig{
+    modelPath: "/Users/arnaudbruyer/Code/hive/models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
+    maxSeqLen: 2048,
+    temperature: 0.7,
+    topK: 40
+  }
+}
+
+# =============================================================================
+# Distributed Model Loading
+# =============================================================================
+
+# @model_shard enables distributed model sharding across nodes
+# Strategy "memory_balanced" distributes layers to balance memory usage
+# max_shards limits the number of nodes used (default: 4)
+# prefer_tier prefers certain tier nodes for better performance
+@model_shard(
+  strategy: "memory_balanced",
+  max_shards: 3,
+  prefer_tier: "edge"
+)
+@scopes:cloud,edge,device  # Can run on any tier
+@parallel                  # Enable distribution
+func loadDistributedModel(config LLMConfig) DistributedLLM {
+  # Analyze model topology from GGUF file
+  topology := analyzeModelTopology(config.modelPath)
+
+  print("Model:", topology.architecture)
+  print("  Layers:", topology.numLayers)
+  print("  Hidden dim:", topology.hiddenDim)
+  print("  Vocabulary:", topology.vocabSize)
+  print("  Total memory:", topology.totalMemory, "MB")
+
+  # Find available nodes with "llm" capability
+  nodes := findNodesWithCapability("llm")
+  print("\nAvailable nodes:", len(nodes))
+
+  # Create shard coordinator
+  coordinator := newShardCoordinator(topology)
+
+  # Create distribution plan
+  shards := coordinator.createShardPlan(nodes)
+  print("\nShard distribution:")
+  for i := 0; i < len(shards); i = i + 1 {
+    shard := shards[i]
+    print("  Shard", i, "on", shard.nodeId)
+    print("    Layers:", len(shard.layers))
+    print("    Memory:", shard.totalMemory, "MB")
+    print("    Load factor:", int(shard.loadFactor * 100), "%")
+  }
+
+  # Create pipeline executor
+  executor := newPipelineExecutor(coordinator, registry, 1, config.maxSeqLen)
+
+  # Start load balancer
+  balancer := newLayerBalancer(coordinator, bsMinLatency, 0.3, 60.0)
+  balancer.startBalancer()
+
+  return DistributedLLM{
+    config: config,
+    coordinator: coordinator,
+    executor: executor,
+    balancer: balancer
+  }
+}
+
+# =============================================================================
+# Distributed Inference
+# =============================================================================
+
+# Run inference on the distributed model
+# Uses @near:layer{0} to prefer node with embedding layer for efficiency
+@scopes:cloud,edge,device
+@parallel
+@near:layer{0}
+func generateText(model DistributedLLM, prompt string, maxTokens int) string {
+  print("\n=== Generating Text ===")
+  print("Prompt:", prompt)
+  print("Max tokens:", maxTokens)
+
+  # Tokenize prompt
+  tokens := tokenize(model, prompt)
+  print("Prompt tokens:", len(tokens))
+
+  # Generate tokens using distributed pipeline
+  generated := generateTokens(model.executor, tokens, maxTokens)
+  print("Generated", len(generated) - len(tokens), "new tokens")
+
+  # Detokenize result
+  result := detokenize(model, generated)
+
+  print("\nResult:", result)
+  return result
+}
+
+# Stream tokens as they're generated (for interactive use)
+@scopes:cloud,edge,device
+@parallel
+func generateTextStream(model DistributedLLM, prompt string, maxTokens int) []string {
+  tokens := tokenize(model, prompt)
+  generated := []string{}
+
+  currentTokens := tokens
+
+  for i := 0; i < maxTokens; i = i + 1 {
+    # Run pipeline for next token
+    logits := runPipeline(model.executor, currentTokens)
+
+    # Sample next token
+    nextToken := sampleToken(logits, model.config.temperature, model.config.topK)
+
+    # Detokenize and emit
+    tokenText := detokenizeSingle(model, nextToken)
+    generated = append(generated, tokenText)
+    print(tokenText, end: "")
+
+    # Append to context
+    currentTokens = append(currentTokens, nextToken)
+  }
+
+  print("\n")
+  return generated
+}
+
+# =============================================================================
+# Chat Interface
+# =============================================================================
+
+type ChatMessage struct {
+  role string     # "system", "user", "assistant"
+  content string
+}
+
+type ChatSession struct {
+  model DistributedLLM
+  messages []ChatMessage
+  systemPrompt string
+}
+
+@scopes:cloud,edge,device
+@parallel
+func newChatSession(model DistributedLLM, systemPrompt string) ChatSession {
+  return ChatSession{
+    model: model,
+    messages: []ChatMessage{},
+    systemPrompt: systemPrompt
+  }
+}
+
+@scopes:cloud,edge,device
+@parallel
+func chat(session ChatSession, userMessage string) string {
+  # Add user message
+  session.messages = append(session.messages, ChatMessage{
+    role: "user",
+    content: userMessage
+  })
+
+  # Format prompt with chat history
+  prompt := formatChatPrompt(session.systemPrompt, session.messages)
+
+  # Generate response
+  response := generateText(session.model, prompt, 100)
+
+  # Add assistant response to history
+  session.messages = append(session.messages, ChatMessage{
+    role: "assistant",
+    content: response
+  })
+
+  return response
+}
+
+# =============================================================================
+# Monitoring & Statistics
+# =============================================================================
+
+@scopes:cloud,edge,device
+func printModelStats(model DistributedLLM) {
+  print("\n=== Model Statistics ===")
+
+  # Shard distribution
+  print("\nShard Distribution:")
+  for i := 0; i < len(model.coordinator.shards); i = i + 1 {
+    shard := model.coordinator.shards[i]
+    print("  Shard", i, "-", shard.nodeId)
+    print("    Memory:", shard.totalMemory, "MB")
+    print("    Layers:", len(shard.layers))
+  }
+
+  # Load balancer stats
+  stats := model.balancer.getBalancerStats()
+  print("\nLoad Balancer:")
+  print("  Strategy:", stats["strategy"])
+  print("  Enabled:", stats["enabled"])
+  print("  Threshold:", int(stats["rebalanceThreshold"] * 100), "%")
+
+  # Per-shard metrics
+  print("\nShard Metrics:")
+  for i := 0; i < len(stats["shards"]); i = i + 1 {
+    shardStats := stats["shards"][i]
+    print("  Shard", shardStats["shardId"], "-", shardStats["nodeId"])
+    print("    Latency:", int(shardStats["avgLatencyMs"]), "ms")
+    print("    CPU:", int(shardStats["cpuUsage"] * 100), "%")
+    print("    Memory:", shardStats["memoryUsage"], "MB")
+    print("    Throughput:", shardStats["throughputTps"], "tokens/sec")
+  }
+
+  # Imbalance
+  imbalance := model.balancer.calculateImbalance()
+  print("\nLoad Imbalance:", int(imbalance * 100), "%")
+}
+
+# =============================================================================
+# Main Program
+# =============================================================================
+
+@scopes:cloud,edge,device
+func main() {
+  print("=================================")
+  print("Distributed LLM Inference Example")
+  print("=================================\n")
+
+  # Load model with distributed sharding
+  config := defaultConfig()
+  model := loadDistributedModel(config)
+
+  print("\n--- Test 1: Simple Text Generation ---")
+  prompt1 := "Once upon a time"
+  result1 := generateText(model, prompt1, 20)
+
+  print("\n--- Test 2: Chat Interface ---")
+  session := newChatSession(model, "You are a helpful AI assistant.")
+
+  response1 := chat(session, "What is Scatter?")
+  print("Assistant:", response1)
+
+  response2 := chat(session, "How does distributed inference work?")
+  print("Assistant:", response2)
+
+  print("\n--- Test 3: Streaming Generation ---")
+  print("Streaming generation: ")
+  generateTextStream(model, "The future of AI is", 30)
+
+  # Show statistics
+  printModelStats(model)
+
+  print("\n=== Done ===")
+}

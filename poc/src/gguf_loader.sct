@@ -1,0 +1,439 @@
+# GGUF Model Loader - Bridge to Scatter Runtime
+# Connects to src/runtime/model_shard.nim for real GGUF loading
+# Supports distributed layer loading and sharding
+
+import tensor_ops
+
+# =============================================================================
+# GGUF Types (matching runtime types)
+# =============================================================================
+
+type GGMLType enum {
+  GGML_TYPE_F32
+  GGML_TYPE_F16
+  GGML_TYPE_Q4_0
+  GGML_TYPE_Q4_1
+  GGML_TYPE_Q4_K
+  GGML_TYPE_Q8_0
+  GGML_TYPE_Q8_K
+}
+
+type TensorInfo struct {
+  name string
+  ggmlType GGMLType
+  dims []int
+  offset int64
+  size int64
+}
+
+type LayerType enum {
+  ltEmbedding
+  ltTransformer
+  ltNormalization
+  ltOutput
+}
+
+type LayerInfo struct {
+  index int
+  layerType LayerType
+  tensorNames []string
+  tensorOffsets []int64
+  tensorSizes []int64
+  estimatedMemory int      # MB
+  estimatedFlops int64
+  dependencies []int
+}
+
+type ModelTopology struct {
+  modelPath string
+  architecture string      # "llama", "mistral", "phi", etc.
+  numLayers int
+  hiddenDim int
+  numHeads int
+  numKVHeads int           # For GQA
+  vocabSize int
+  contextLen int
+  layers []LayerInfo
+  totalMemory int          # MB
+  totalParams int64
+}
+
+type ShardPlan struct {
+  shardId int
+  nodeId string
+  nodeTier string          # "device", "lan", "cloud"
+  layers []LayerInfo
+  totalMemory int          # MB
+  totalFlops int64
+  loadFactor float         # 0.0-1.0
+}
+
+type NodeCapabilities struct {
+  nodeId string
+  tier string
+  memoryTotal int          # MB
+  memoryFree int           # MB
+  cpuCores int
+  hasGPU bool
+  gpuMemory int            # MB
+}
+
+# =============================================================================
+# FFI Bridge to Runtime
+# =============================================================================
+
+# These functions will be implemented by calling into Nim runtime
+# via FFI when transpiled
+
+@ffi
+func analyzeModelTopology_impl(modelPath string) ModelTopology
+
+@ffi
+func loadLayerTensors_impl(modelPath string, layerIdx int) []byte
+
+@ffi
+func createShardPlan_impl(topology ModelTopology, nodes []NodeCapabilities) []ShardPlan
+
+# =============================================================================
+# High-Level API
+# =============================================================================
+
+func analyzeModel(modelPath string) ModelTopology {
+  # Analyze GGUF file structure and extract model topology
+  print("Analyzing GGUF model:", modelPath)
+
+  topology := analyzeModelTopology_impl(modelPath)
+
+  print("Model loaded:")
+  print("  Architecture:", topology.architecture)
+  print("  Layers:", topology.numLayers)
+  print("  Hidden dim:", topology.hiddenDim)
+  print("  Heads:", topology.numHeads, "(KV:", topology.numKVHeads, ")")
+  print("  Vocab:", topology.vocabSize)
+  print("  Context:", topology.contextLen)
+  print("  Total memory:", topology.totalMemory, "MB")
+  print("  Total params:", toFloat(topology.totalParams) / 1e9, "B")
+
+  return topology
+}
+
+func loadLayer(modelPath string, layer LayerInfo) []Tensor {
+  # Load tensors for a specific layer from GGUF file
+  print("Loading layer", layer.index, "(", layer.estimatedMemory, "MB)")
+
+  tensors := []Tensor{}
+
+  # Load raw tensor data
+  data := loadLayerTensors_impl(modelPath, layer.index)
+
+  # Parse tensors from raw data
+  # For now, return empty tensors (will be implemented with real parsing)
+  for i := 0; i < len(layer.tensorNames); i = i + 1 {
+    tensor := zeros([]int{1024, 1024})  # Placeholder
+    tensors = append(tensors, tensor)
+  }
+
+  print("  Loaded", len(tensors), "tensors")
+
+  return tensors
+}
+
+func planSharding(topology ModelTopology, nodes []NodeCapabilities) []ShardPlan {
+  # Create layer distribution plan across nodes
+  print("\nPlanning layer distribution across", len(nodes), "nodes")
+
+  shards := createShardPlan_impl(topology, nodes)
+
+  print("\nShard distribution:")
+  for shard in shards {
+    print("Shard", shard.shardId, "(", shard.nodeId, "):")
+    print("  Layers:", len(shard.layers))
+    print("  Memory:", shard.totalMemory, "MB")
+    print("  Load:", int(shard.loadFactor * 100.0), "%")
+  }
+
+  return shards
+}
+
+# =============================================================================
+# Model Architecture Presets
+# =============================================================================
+
+func detectArchitecture(topology ModelTopology) string {
+  # Detect specific model architecture from topology
+
+  arch := topology.architecture
+  layers := topology.numLayers
+  hidden := topology.hiddenDim
+
+  # Llama 3 8B
+  if arch == "llama" and layers == 32 and hidden == 4096 {
+    return "llama-3-8b"
+  }
+
+  # Mistral 7B
+  if arch == "llama" and layers == 32 and hidden == 4096 and topology.contextLen > 8192 {
+    return "mistral-7b"
+  }
+
+  # Phi-2
+  if layers == 32 and hidden == 2560 {
+    return "phi-2"
+  }
+
+  # Generic
+  return arch + "-" + toString(layers) + "L"
+}
+
+func getModelConfig(architecture string) ModelConfig {
+  # Return optimal config for known architectures
+
+  if architecture == "llama-3-8b" {
+    return ModelConfig{
+      useGQA: true,
+      numKVHeads: 8,
+      ropeTheta: 500000.0,
+      contextWindow: 8192,
+      quantization: "Q4_K_M"
+    }
+  }
+
+  if architecture == "mistral-7b" {
+    return ModelConfig{
+      useGQA: true,
+      numKVHeads: 8,
+      ropeTheta: 10000.0,
+      contextWindow: 32768,
+      quantization: "Q4_K_M"
+    }
+  }
+
+  if architecture == "phi-2" {
+    return ModelConfig{
+      useGQA: false,
+      numKVHeads: 32,
+      ropeTheta: 10000.0,
+      contextWindow: 2048,
+      quantization: "Q4_0"
+    }
+  }
+
+  # Default config
+  return ModelConfig{
+    useGQA: false,
+    numKVHeads: 32,
+    ropeTheta: 10000.0,
+    contextWindow: 2048,
+    quantization: "Q4_0"
+  }
+}
+
+type ModelConfig struct {
+  useGQA bool
+  numKVHeads int
+  ropeTheta float
+  contextWindow int
+  quantization string
+}
+
+# =============================================================================
+# Tensor Parsing from GGUF
+# =============================================================================
+
+func parseTensorFromGGUF(data []byte, info TensorInfo) Tensor {
+  # Parse raw GGUF tensor data into Tensor structure
+
+  # Calculate total elements
+  numElements := 1
+  for dim in info.dims {
+    numElements = numElements * dim
+  }
+
+  # Create tensor
+  tensor := Tensor{
+    data: []float{},
+    shape: TensorShape{
+      ndim: len(info.dims),
+      dims: info.dims
+    },
+    dtype: TensorDtype{
+      name: "float32",
+      size: 4
+    },
+    strides: []int{}
+  }
+
+  # Dequantize based on GGML type
+  if info.ggmlType == GGML_TYPE_F32 {
+    # Already float32, copy directly
+    tensor.data = bytesToFloats(data)
+  } else if info.ggmlType == GGML_TYPE_Q4_0 or info.ggmlType == GGML_TYPE_Q4_K {
+    # Dequantize Q4
+    tensor.data = dequantizeQ4FromBytes(data, numElements)
+  } else if info.ggmlType == GGML_TYPE_Q8_0 or info.ggmlType == GGML_TYPE_Q8_K {
+    # Dequantize Q8
+    tensor.data = dequantizeQ8FromBytes(data, numElements)
+  } else {
+    # Unsupported type - return zeros
+    tensor.data = makeFloatArray(numElements, 0.0)
+  }
+
+  return tensor
+}
+
+func bytesToFloats(data []byte) []float {
+  # Convert raw bytes to float array
+  # Assumes little-endian float32
+
+  numFloats := len(data) / 4
+  result := []float{}
+
+  for i := 0; i < numFloats; i = i + 1 {
+    # Extract 4 bytes and convert to float
+    # This would use actual byte manipulation in real implementation
+    result = append(result, 0.0)
+  }
+
+  return result
+}
+
+func dequantizeQ4FromBytes(data []byte, numElements int) []float {
+  # Dequantize Q4 format to float32
+  # Q4: 32 values per block, 2 values per byte + scale factor
+
+  result := makeFloatArray(numElements, 0.0)
+  blockSize := 32
+  numBlocks := numElements / blockSize
+
+  for b := 0; b < numBlocks; b = b + 1 {
+    # Extract scale factor (first 2 bytes of block)
+    blockOffset := b * 18  # 2 bytes scale + 16 bytes data
+
+    # Placeholder: would extract actual scale from bytes
+    scale := 1.0
+
+    # Dequantize 32 values
+    for i := 0; i < blockSize; i = i + 1 {
+      # Extract 4-bit value and scale
+      idx := b * blockSize + i
+      result[idx] = scale * 1.0  # Placeholder
+    }
+  }
+
+  return result
+}
+
+func dequantizeQ8FromBytes(data []byte, numElements int) []float {
+  # Dequantize Q8 format to float32
+
+  result := makeFloatArray(numElements, 0.0)
+  blockSize := 32
+  numBlocks := numElements / blockSize
+
+  for b := 0; b < numBlocks; b = b + 1 {
+    scale := 1.0  # Placeholder
+
+    for i := 0; i < blockSize; i = i + 1 {
+      idx := b * blockSize + i
+      result[idx] = scale * 1.0  # Placeholder
+    }
+  }
+
+  return result
+}
+
+# =============================================================================
+# Memory Estimation
+# =============================================================================
+
+func estimateMemoryUsage(topology ModelTopology, quantization string) int {
+  # Estimate total memory needed for model
+
+  totalParams := topology.totalParams
+
+  bytesPerParam := 4  # Default FP32
+
+  if quantization == "Q4_0" or quantization == "Q4_K" or quantization == "Q4_K_M" {
+    bytesPerParam = 1  # ~4 bits per param (with overhead)
+  } else if quantization == "Q8_0" or quantization == "Q8_K" {
+    bytesPerParam = 1  # ~8 bits per param
+  } else if quantization == "F16" {
+    bytesPerParam = 2
+  }
+
+  # Total memory = params + KV cache + overhead
+  modelMemory := int(toFloat(totalParams) * toFloat(bytesPerParam) / 1024.0 / 1024.0)
+  kvCacheMemory := estimateKVCacheSize(topology)
+  overheadMemory := 500  # MB for runtime, buffers, etc.
+
+  return modelMemory + kvCacheMemory + overheadMemory
+}
+
+func estimateKVCacheSize(topology ModelTopology) int {
+  # Estimate KV cache memory for max context
+
+  layers := topology.numLayers
+  contextLen := topology.contextLen
+  hiddenDim := topology.hiddenDim
+
+  # KV cache: 2 (K+V) * layers * context * hidden * 2 bytes (FP16)
+  cacheSizeBytes := 2 * layers * contextLen * hiddenDim * 2
+
+  return int(toFloat(cacheSizeBytes) / 1024.0 / 1024.0)
+}
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+func makeFloatArray(size int, value float) []float {
+  arr := []float{}
+  for i := 0; i < size; i = i + 1 {
+    arr = append(arr, value)
+  }
+  return arr
+}
+
+func toFloat(n int64) float {
+  return 0.0  # Placeholder
+}
+
+func toString(n int) string {
+  return "N"  # Placeholder
+}
+
+# =============================================================================
+# Node Management
+# =============================================================================
+
+func detectLocalCapabilities() NodeCapabilities {
+  # Detect capabilities of local node
+  # Would use system APIs in real implementation
+
+  return NodeCapabilities{
+    nodeId: "local-node",
+    tier: "device",
+    memoryTotal: 16384,  # 16 GB
+    memoryFree: 8192,    # 8 GB available
+    cpuCores: 8,
+    hasGPU: false,
+    gpuMemory: 0
+  }
+}
+
+func createNodePool() []NodeCapabilities {
+  # Create pool of available nodes
+  # For now, just return local node
+  # In real implementation, would discover LAN/cloud nodes
+
+  nodes := []NodeCapabilities{}
+
+  # Local node
+  local := detectLocalCapabilities()
+  nodes = append(nodes, local)
+
+  # TODO: Discover LAN nodes via mDNS/mesh
+  # TODO: Connect to cloud nodes
+
+  return nodes
+}

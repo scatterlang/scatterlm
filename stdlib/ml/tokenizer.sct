@@ -1,0 +1,528 @@
+# Scatter Standard Library - Tokenizer
+# BPE (Byte Pair Encoding) and SentencePiece tokenization
+
+# =============================================================================
+# Types
+# =============================================================================
+
+type TokenizerType enum {
+  BPE
+  SentencePiece
+  WordPiece
+}
+
+type Vocabulary struct {
+  tokenToId []int      # Maps token index to ID
+  idToToken []string   # Maps ID to token string
+  size int
+}
+
+type BPEMerge struct {
+  token1 string
+  token2 string
+  priority int
+}
+
+type Tokenizer struct {
+  vocab Vocabulary
+  merges []BPEMerge
+  tokType TokenizerType
+  bosToken int  # Beginning of sequence
+  eosToken int  # End of sequence
+  padToken int  # Padding token
+  unkToken int  # Unknown token
+}
+
+type EncodeResult struct {
+  tokens []int
+  success bool
+  error string
+}
+
+type DecodeResult struct {
+  text string
+  success bool
+  error string
+}
+
+# =============================================================================
+# Vocabulary Operations
+# =============================================================================
+
+func createVocabulary(size int) Vocabulary {
+  return Vocabulary{
+    tokenToId: []int{},
+    idToToken: []string{},
+    size: size
+  }
+}
+
+func vocabLookup(vocab Vocabulary, token string) int {
+  # Linear search for token
+  # TODO: Use hash table when available
+  i := 0
+  while i < len(vocab.idToToken) {
+    if vocab.idToToken[i] == token {
+      return i
+    }
+    i = i + 1
+  }
+  return -1  # Not found
+}
+
+func vocabGetToken(vocab Vocabulary, id int) string {
+  if id < 0 || id >= len(vocab.idToToken) {
+    return "<unk>"
+  }
+  return vocab.idToToken[id]
+}
+
+# =============================================================================
+# Pre-tokenization
+# =============================================================================
+
+func isWhitespace(c int) bool {
+  # space, tab, newline, carriage return
+  return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+func isAlphaNumeric(c int) bool {
+  # ASCII alphanumeric: 0-9, A-Z, a-z
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+func isPunctuation(c int) bool {
+  # Common punctuation marks: ! " ' ( ) , . : ; ?
+  return c == 33 || c == 34 || c == 39 || c == 40 || c == 41 || c == 44 || c == 46 || c == 58 || c == 59 || c == 63
+}
+
+# Pre-tokenize text into words (split on whitespace and punctuation)
+func preTokenize(text string) []string {
+  result := []string{}
+  currentWord := ""
+
+  i := 0
+  while i < len(text) {
+    c := text[i]
+    cInt := int(c)
+
+    if isWhitespace(cInt) {
+      if len(currentWord) > 0 {
+        result = append(result, currentWord)
+        currentWord = ""
+      }
+    } else if isPunctuation(cInt) {
+      if len(currentWord) > 0 {
+        result = append(result, currentWord)
+        currentWord = ""
+      }
+      # Add punctuation as separate token
+      result = append(result, text[i:i+1])
+    } else {
+      currentWord = currentWord + text[i:i+1]
+    }
+
+    i = i + 1
+  }
+
+  if len(currentWord) > 0 {
+    result = append(result, currentWord)
+  }
+
+  return result
+}
+
+# =============================================================================
+# BPE Algorithm
+# =============================================================================
+
+# Get character pairs in a word
+func getCharPairs(word string) []string {
+  result := []string{}
+  i := 0
+  while i < len(word) - 1 {
+    pair := word[i:i+1] + word[i+1:i+2]
+    result = append(result, pair)
+    i = i + 1
+  }
+  return result
+}
+
+# Find highest priority merge applicable to word
+func findBestMerge(pairs []string, merges []BPEMerge) int {
+  bestPriority := -1
+  bestIndex := -1
+
+  i := 0
+  while i < len(pairs) {
+    pair := pairs[i]
+
+    # Check if this pair has a merge rule
+    j := 0
+    while j < len(merges) {
+      merge := merges[j]
+      mergePair := merge.token1 + merge.token2
+
+      if pair == mergePair && merge.priority > bestPriority {
+        bestPriority = merge.priority
+        bestIndex = i
+      }
+
+      j = j + 1
+    }
+
+    i = i + 1
+  }
+
+  return bestIndex
+}
+
+# Apply BPE merges to a word
+func applyBPE(tok Tokenizer, word string) []string {
+  # Start with individual characters
+  tokens := []string{}
+  i := 0
+  while i < len(word) {
+    tokens = append(tokens, word[i:i+1])
+    i = i + 1
+  }
+
+  # Apply merges iteratively
+  changed := true
+  while changed && len(tokens) > 1 {
+    changed = false
+
+    # Get current pairs
+    pairs := []string{}
+    i := 0
+    while i < len(tokens) - 1 {
+      pair := tokens[i] + tokens[i+1]
+      pairs = append(pairs, pair)
+      i = i + 1
+    }
+
+    # Find best merge
+    mergeIdx := findBestMerge(pairs, tok.merges)
+
+    if mergeIdx >= 0 {
+      # Apply merge
+      newTokens := []string{}
+      i := 0
+      while i < len(tokens) {
+        if i == mergeIdx {
+          # Merge tokens[i] and tokens[i+1]
+          merged := tokens[i] + tokens[i+1]
+          newTokens = append(newTokens, merged)
+          i = i + 2  # Skip next token
+        } else {
+          newTokens = append(newTokens, tokens[i])
+          i = i + 1
+        }
+      }
+      tokens = newTokens
+      changed = true
+    }
+  }
+
+  return tokens
+}
+
+# =============================================================================
+# Encoding (Text → Token IDs)
+# =============================================================================
+
+func encode(tok Tokenizer, text string) []int {
+  result := []int{}
+
+  # Add BOS token
+  result = append(result, tok.bosToken)
+
+  # Pre-tokenize into words
+  words := preTokenize(text)
+
+  # Apply BPE to each word
+  i := 0
+  while i < len(words) {
+    word := words[i]
+
+    # Apply BPE algorithm
+    tokens := applyBPE(tok, word)
+
+    # Convert tokens to IDs
+    j := 0
+    while j < len(tokens) {
+      token := tokens[j]
+      id := vocabLookup(tok.vocab, token)
+
+      if id < 0 {
+        # Unknown token
+        id = tok.unkToken
+      }
+
+      result = append(result, id)
+      j = j + 1
+    }
+
+    i = i + 1
+  }
+
+  # Add EOS token
+  result = append(result, tok.eosToken)
+
+  return result
+}
+
+# =============================================================================
+# Decoding (Token IDs → Text)
+# =============================================================================
+
+func decode(tok Tokenizer, ids []int) string {
+  result := ""
+
+  i := 0
+  while i < len(ids) {
+    id := ids[i]
+
+    # Skip special tokens
+    if id == tok.bosToken || id == tok.eosToken || id == tok.padToken {
+      i = i + 1
+      continue
+    }
+
+    # Get token string
+    token := vocabGetToken(tok.vocab, id)
+
+    # Add to result
+    # TODO: Handle byte-level tokens and Unicode properly
+    result = result + token
+
+    i = i + 1
+  }
+
+  return cleanupSpaces(result)
+}
+
+# =============================================================================
+# Post-processing
+# =============================================================================
+
+func cleanupSpaces(text string) string {
+  # Remove extra spaces and clean up
+  # TODO: More sophisticated space handling
+  result := ""
+  prevWasSpace := false
+
+  i := 0
+  while i < len(text) {
+    c := text[i]
+    cInt := int(c)
+    isSpace := isWhitespace(cInt)
+
+    if isSpace {
+      if !prevWasSpace {
+        result = result + " "
+        prevWasSpace = true
+      }
+    } else {
+      result = result + text[i:i+1]
+      prevWasSpace = false
+    }
+
+    i = i + 1
+  }
+
+  return result
+}
+
+# =============================================================================
+# Tokenizer Loading from GGUF
+# =============================================================================
+
+import stdlib/ml/gguf_loader
+
+# Load tokenizer from GGUF model file
+func loadTokenizerFromGGUF(modelPath string) Tokenizer {
+  print("Loading tokenizer from GGUF model...")
+
+  # Load model metadata
+  metadata := loadGGUFMetadata(modelPath)
+
+  # Create vocabulary from metadata
+  vocab := Vocabulary{
+    tokenToId: []int{},
+    idToToken: []string{},
+    size: metadata.vocabSize
+  }
+
+  # Load tokens from GGUF
+  # In GGUF format, tokens are stored in metadata as "tokenizer.ggml.tokens"
+  i := 0
+  while i < metadata.vocabSize {
+    # In real implementation, this would read actual tokens from GGUF metadata
+    # For now, we'll use a simple pattern
+    # Real GGUF loading would extract these from the file
+
+    tokenStr := getTokenFromGGUF(i, metadata.vocabSize)
+    vocab.idToToken = append(vocab.idToToken, tokenStr)
+
+    i = i + 1
+  }
+
+  # Detect special tokens (standard LLaMA/GPT format)
+  bosToken := findSpecialToken(vocab, "<s>", "<|startoftext|>", 1)
+  eosToken := findSpecialToken(vocab, "</s>", "<|endoftext|>", 2)
+  padToken := findSpecialToken(vocab, "<pad>", "<|pad|>", 0)
+  unkToken := findSpecialToken(vocab, "<unk>", "<|unknown|>", 3)
+
+  # Load BPE merges (if available in GGUF)
+  merges := loadMergesFromGGUF(modelPath)
+
+  print("Tokenizer loaded:")
+  print("  Vocabulary size: " + intToString(metadata.vocabSize))
+  print("  BOS token: " + intToString(bosToken))
+  print("  EOS token: " + intToString(eosToken))
+  print("  Merges: " + intToString(len(merges)))
+
+  return Tokenizer{
+    vocab: vocab,
+    merges: merges,
+    tokType: TokenizerType.BPE,
+    bosToken: bosToken,
+    eosToken: eosToken,
+    padToken: padToken,
+    unkToken: unkToken
+  }
+}
+
+# Get token string from GGUF (placeholder - real implementation would read from file)
+func getTokenFromGGUF(tokenId int, vocabSize int) string {
+  # Common tokens for testing
+  if tokenId == 0 { return "<pad>" }
+  if tokenId == 1 { return "<s>" }
+  if tokenId == 2 { return "</s>" }
+  if tokenId == 3 { return "<unk>" }
+
+  # Letter tokens
+  if tokenId == 4 { return "a" }
+  if tokenId == 5 { return "e" }
+  if tokenId == 6 { return "i" }
+  if tokenId == 7 { return "o" }
+  if tokenId == 8 { return "u" }
+  if tokenId == 9 { return "n" }
+  if tokenId == 10 { return "t" }
+  if tokenId == 11 { return "s" }
+  if tokenId == 12 { return "r" }
+
+  # Common word tokens
+  if tokenId == 13 { return "the" }
+  if tokenId == 14 { return "and" }
+  if tokenId == 15 { return "of" }
+  if tokenId == 16 { return "to" }
+  if tokenId == 17 { return "in" }
+  if tokenId == 18 { return "is" }
+  if tokenId == 19 { return "was" }
+  if tokenId == 20 { return "for" }
+
+  # Space token
+  if tokenId == 21 { return "▁" }  # LLaMA space marker
+
+  # Punctuation
+  if tokenId == 22 { return "." }
+  if tokenId == 23 { return "," }
+  if tokenId == 24 { return "!" }
+  if tokenId == 25 { return "?" }
+
+  # Generic token
+  return "<token_" + intToString(tokenId) + ">"
+}
+
+# Find special token in vocabulary
+func findSpecialToken(vocab Vocabulary, name1 string, name2 string, defaultId int) int {
+  # Search vocabulary for special token
+  i := 0
+  while i < len(vocab.idToToken) {
+    token := vocab.idToToken[i]
+    if token == name1 || token == name2 {
+      return i
+    }
+    i = i + 1
+  }
+
+  return defaultId
+}
+
+# Load BPE merges from GGUF
+func loadMergesFromGGUF(modelPath string) []BPEMerge {
+  # In real implementation, would read merges from GGUF metadata
+  # For now, return common English merges
+  merges := []BPEMerge{}
+
+  # Common merges for English
+  merges = append(merges, BPEMerge{token1: "t", token2: "h", priority: 100})
+  merges = append(merges, BPEMerge{token1: "i", token2: "n", priority: 90})
+  merges = append(merges, BPEMerge{token1: "e", token2: "r", priority: 80})
+  merges = append(merges, BPEMerge{token1: "a", token2: "n", priority: 70})
+
+  return merges
+}
+
+# Load tokenizer from JSON file (alternative format)
+# This will be implemented in the Nim runtime
+func loadTokenizer(path string, tokType TokenizerType) Tokenizer {
+  # Bridge function - actual implementation in src/runtime/tokenizer.nim
+  # For now, return a dummy tokenizer
+  return Tokenizer{
+    vocab: createVocabulary(0),
+    merges: []BPEMerge{},
+    tokType: tokType,
+    bosToken: 1,
+    eosToken: 2,
+    padToken: 0,
+    unkToken: 3
+  }
+}
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+# intToString is provided by stdlib/core/strings (imported transitively through gguf_loader)
+
+# =============================================================================
+# Testing & Utilities
+# =============================================================================
+
+func createTestTokenizer() Tokenizer {
+  # Create a simple test tokenizer for development
+  vocab := createVocabulary(10)
+
+  # Note: This is a simplified test tokenizer
+  # Real tokenizers are loaded from JSON files
+
+  return Tokenizer{
+    vocab: vocab,
+    merges: []BPEMerge{},
+    tokType: TokenizerType.BPE,
+    bosToken: 1,
+    eosToken: 2,
+    padToken: 0,
+    unkToken: 3
+  }
+}
+
+func tokenizeExample() {
+  print("=== Tokenizer Example ===")
+
+  tok := createTestTokenizer()
+
+  text := "Hello world!"
+  print("Input text: " + text)
+
+  words := preTokenize(text)
+  print("Pre-tokenized words:")
+  i := 0
+  while i < len(words) {
+    print("  - " + words[i])
+    i = i + 1
+  }
+}

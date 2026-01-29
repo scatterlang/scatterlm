@@ -1,0 +1,332 @@
+# KV Cache Optimization for ScatterLM
+# Efficient key-value cache for transformer inference
+#
+# Features:
+# - Multi-head attention cache
+# - Batch support
+# - Memory-efficient storage
+# - Cache reuse for continuous generation
+
+import tensor_ops
+
+# =============================================================================
+# KV Cache Structure
+# =============================================================================
+
+type KVCache struct {
+  keys []Tensor           # [num_layers][batch_size, seq_len, hidden_dim]
+  values []Tensor         # [num_layers][batch_size, seq_len, hidden_dim]
+  seqLen int              # Current sequence length
+  maxSeqLen int           # Maximum capacity
+  numLayers int
+  numHeads int
+  headDim int
+}
+
+type CacheConfig struct {
+  numLayers int
+  numHeads int
+  headDim int
+  maxSeqLen int
+  batchSize int
+}
+
+# =============================================================================
+# Cache Initialization
+# =============================================================================
+
+func initKVCache(config CacheConfig) KVCache {
+  # Initialize empty cache with pre-allocated buffers
+  keys := []Tensor{}
+  values := []Tensor{}
+
+  hiddenDim := config.numHeads * config.headDim
+
+  # Allocate cache for each layer
+  for layer := 0; layer < config.numLayers; layer = layer + 1 {
+    # Shape: [batch_size, max_seq_len, hidden_dim]
+    keyCache := zeros([]int{config.batchSize, config.maxSeqLen, hiddenDim})
+    valueCache := zeros([]int{config.batchSize, config.maxSeqLen, hiddenDim})
+
+    keys = append(keys, keyCache)
+    values = append(values, valueCache)
+  }
+
+  return KVCache{
+    keys: keys,
+    values: values,
+    seqLen: 0,
+    maxSeqLen: config.maxSeqLen,
+    numLayers: config.numLayers,
+    numHeads: config.numHeads,
+    headDim: config.headDim
+  }
+}
+
+# =============================================================================
+# Cache Operations
+# =============================================================================
+
+func updateCache(cache KVCache, layer int, newKeys Tensor, newValues Tensor) KVCache {
+  # Append new keys/values to cache for a specific layer
+  # newKeys/newValues: [batch_size, new_seq_len, hidden_dim]
+
+  if layer < 0 or layer >= cache.numLayers {
+    return cache  # Invalid layer
+  }
+
+  # Get current cache for this layer
+  layerKeys := cache.keys[layer]
+  layerValues := cache.values[layer]
+
+  # Copy new keys/values into cache at current position
+  newSeqLen := newKeys.shape.dims[1]
+  batchSize := newKeys.shape.dims[0]
+  hiddenDim := newKeys.shape.dims[2]
+
+  for b := 0; b < batchSize; b = b + 1 {
+    for s := 0; s < newSeqLen; s = s + 1 {
+      dstPos := cache.seqLen + s
+
+      if dstPos >= cache.maxSeqLen {
+        # Cache full - would need to implement eviction strategy
+        break
+      }
+
+      for h := 0; h < hiddenDim; h = h + 1 {
+        # Flatten 3D indices to 1D
+        srcIdx := (b * newSeqLen * hiddenDim) + (s * hiddenDim) + h
+        dstIdx := (b * cache.maxSeqLen * hiddenDim) + (dstPos * hiddenDim) + h
+
+        layerKeys.data[dstIdx] = newKeys.data[srcIdx]
+        layerValues.data[dstIdx] = newValues.data[srcIdx]
+      }
+    }
+  }
+
+  # Update sequence length
+  cache.seqLen = cache.seqLen + newSeqLen
+
+  return cache
+}
+
+func getCache(cache KVCache, layer int) (Tensor, Tensor) {
+  # Get current keys and values for a layer
+  # Returns: (keys, values) up to current seq_len
+
+  if layer < 0 or layer >= cache.numLayers {
+    # Return empty tensors
+    empty := zeros([]int{1, 1, 1})
+    return (empty, empty)
+  }
+
+  layerKeys := cache.keys[layer]
+  layerValues := cache.values[layer]
+
+  # Slice to current sequence length
+  keys := sliceTensor(layerKeys, 0, cache.seqLen)
+  values := sliceTensor(layerValues, 0, cache.seqLen)
+
+  return (keys, values)
+}
+
+func sliceTensor(t Tensor, start int, end int) Tensor {
+  # Slice tensor along sequence dimension
+  # Simplified - assumes 3D tensor [batch, seq, hidden]
+
+  if t.shape.ndim != 3 {
+    return t
+  }
+
+  batchSize := t.shape.dims[0]
+  hiddenDim := t.shape.dims[2]
+  seqLen := end - start
+
+  result := zeros([]int{batchSize, seqLen, hiddenDim})
+
+  for b := 0; b < batchSize; b = b + 1 {
+    for s := 0; s < seqLen; s = s + 1 {
+      srcPos := start + s
+
+      for h := 0; h < hiddenDim; h = h + 1 {
+        srcIdx := (b * t.shape.dims[1] * hiddenDim) + (srcPos * hiddenDim) + h
+        dstIdx := (b * seqLen * hiddenDim) + (s * hiddenDim) + h
+        result.data[dstIdx] = t.data[srcIdx]
+      }
+    }
+  }
+
+  return result
+}
+
+func clearCache(cache KVCache) KVCache {
+  # Reset cache to empty state
+  cache.seqLen = 0
+  return cache
+}
+
+# =============================================================================
+# Cache Statistics
+# =============================================================================
+
+func cacheUsage(cache KVCache) float {
+  # Return percentage of cache used
+  if cache.maxSeqLen == 0 {
+    return 0.0
+  }
+  return toFloat(cache.seqLen) / toFloat(cache.maxSeqLen)
+}
+
+func cacheMemoryBytes(cache KVCache) int {
+  # Estimate memory usage in bytes
+  # Each float32 = 4 bytes
+  # Total = num_layers * 2 (keys+values) * batch * max_seq * hidden * 4 bytes
+
+  hiddenDim := cache.numHeads * cache.headDim
+  batchSize := 1  # Simplified
+
+  floatsPerLayer := batchSize * cache.maxSeqLen * hiddenDim
+  totalFloats := floatsPerLayer * cache.numLayers * 2  # keys + values
+
+  return totalFloats * 4  # 4 bytes per float32
+}
+
+func printCacheStats(cache KVCache) {
+  print("KV Cache Statistics:")
+  print("  Layers:", cache.numLayers)
+  print("  Current seq_len:", cache.seqLen)
+  print("  Max seq_len:", cache.maxSeqLen)
+  print("  Usage:", cacheUsage(cache) * 100.0, "%")
+  print("  Memory:", cacheMemoryBytes(cache) / 1024 / 1024, "MB")
+}
+
+# =============================================================================
+# Multi-Query Attention (MQA) Cache
+# =============================================================================
+
+type MQACache struct {
+  # Memory-efficient cache for Multi-Query Attention
+  # Shares K/V across attention heads
+  keys []Tensor           # [num_layers][batch_size, seq_len, head_dim]
+  values []Tensor         # [num_layers][batch_size, seq_len, head_dim]
+  seqLen int
+  maxSeqLen int
+  numLayers int
+  headDim int
+}
+
+func initMQACache(numLayers int, headDim int, maxSeqLen int) MQACache {
+  # Initialize MQA cache (much smaller than multi-head)
+  keys := []Tensor{}
+  values := []Tensor{}
+
+  for layer := 0; layer < numLayers; layer = layer + 1 {
+    # Only one K/V per layer (shared across heads)
+    keyCache := zeros([]int{1, maxSeqLen, headDim})
+    valueCache := zeros([]int{1, maxSeqLen, headDim})
+
+    keys = append(keys, keyCache)
+    values = append(values, valueCache)
+  }
+
+  return MQACache{
+    keys: keys,
+    values: values,
+    seqLen: 0,
+    maxSeqLen: maxSeqLen,
+    numLayers: numLayers,
+    headDim: headDim
+  }
+}
+
+# =============================================================================
+# Grouped-Query Attention (GQA) Cache
+# =============================================================================
+
+type GQACache struct {
+  # Cache for Grouped-Query Attention (e.g., Llama 2 70B)
+  # Multiple queries share same K/V
+  keys []Tensor           # [num_layers][batch_size, seq_len, num_kv_heads * head_dim]
+  values []Tensor
+  seqLen int
+  maxSeqLen int
+  numLayers int
+  numKVHeads int          # Number of K/V heads (< num_query_heads)
+  numQueryHeads int       # Number of query heads
+  headDim int
+}
+
+func initGQACache(numLayers int, numKVHeads int, numQueryHeads int, headDim int, maxSeqLen int) GQACache {
+  keys := []Tensor{}
+  values := []Tensor{}
+
+  kvDim := numKVHeads * headDim
+
+  for layer := 0; layer < numLayers; layer = layer + 1 {
+    keyCache := zeros([]int{1, maxSeqLen, kvDim})
+    valueCache := zeros([]int{1, maxSeqLen, kvDim})
+
+    keys = append(keys, keyCache)
+    values = append(values, valueCache)
+  }
+
+  return GQACache{
+    keys: keys,
+    values: values,
+    seqLen: 0,
+    maxSeqLen: maxSeqLen,
+    numLayers: numLayers,
+    numKVHeads: numKVHeads,
+    numQueryHeads: numQueryHeads,
+    headDim: headDim
+  }
+}
+
+# =============================================================================
+# Cache Eviction Strategies
+# =============================================================================
+
+func evictOldest(cache KVCache, numTokens int) KVCache {
+  # Evict oldest tokens when cache is full
+  # Shifts cache left by numTokens positions
+
+  if numTokens >= cache.seqLen {
+    return clearCache(cache)
+  }
+
+  # Shift all layers
+  for layer := 0; layer < cache.numLayers; layer = layer + 1 {
+    layerKeys := cache.keys[layer]
+    layerValues := cache.values[layer]
+
+    # Shift data left
+    batchSize := layerKeys.shape.dims[0]
+    hiddenDim := layerKeys.shape.dims[2]
+    newSeqLen := cache.seqLen - numTokens
+
+    for b := 0; b < batchSize; b = b + 1 {
+      for s := 0; s < newSeqLen; s = s + 1 {
+        srcPos := s + numTokens
+
+        for h := 0; h < hiddenDim; h = h + 1 {
+          srcIdx := (b * cache.maxSeqLen * hiddenDim) + (srcPos * hiddenDim) + h
+          dstIdx := (b * cache.maxSeqLen * hiddenDim) + (s * hiddenDim) + h
+
+          layerKeys.data[dstIdx] = layerKeys.data[srcIdx]
+          layerValues.data[dstIdx] = layerValues.data[srcIdx]
+        }
+      }
+    }
+  }
+
+  cache.seqLen = cache.seqLen - numTokens
+  return cache
+}
+
+func evictLeastImportant(cache KVCache, numTokens int, importance []float) KVCache {
+  # Evict least important tokens based on importance scores
+  # More advanced: would preserve high-attention tokens
+
+  # For now, fallback to evicting oldest
+  return evictOldest(cache, numTokens)
+}

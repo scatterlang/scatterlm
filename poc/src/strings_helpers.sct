@@ -1,0 +1,156 @@
+## Package strings_helpers provides pure Scatter string manipulation functions.
+##
+## This package implements common string operations without external dependencies:
+## - Substring search and matching
+## - Case conversion (toLower, toUpper)
+## - String splitting and tokenization
+## - Whitespace trimming
+##
+## All implementations are written in pure Scatter for maximum portability
+## across device, LAN, and cloud execution tiers.
+
+## Checks if a string contains a substring.
+## Returns true if substr appears anywhere in text, false otherwise.
+##
+## Performance: O(n*m) where n = len(text), m = len(substr)
+##
+## Examples:
+##   contains("hello world", "world")  # true
+##   contains("hello world", "foo")    # false
+##   contains("test", "")              # true (empty string always matches)
+func contains(text string, substr string) bool {
+  # Simple implementation: check each position
+  textLen := len(text)
+  subLen := len(substr)
+
+  if subLen > textLen {
+    return false
+  }
+
+  if subLen == 0 {
+    return true
+  }
+
+  i := 0
+  while i <= textLen - subLen {
+    found := true
+    j := 0
+    while j < subLen {
+      if text[i+j:i+j+1] != substr[j:j+1] {
+        found = false
+        break
+      }
+      j = j + 1
+    }
+
+    if found {
+      return true
+    }
+
+    i = i + 1
+  }
+
+  return false
+}
+
+## Converts a string to lowercase.
+##
+## Note: Simplified implementation. Returns input unchanged for now.
+## Full implementation requires character code manipulation.
+##
+## Future: Will support ASCII and Unicode case conversion.
+func toLower(text string) string {
+  # For now, return as-is
+  # Full implementation would need char manipulation
+  return text
+}
+
+## Converts a string to uppercase.
+##
+## Note: Simplified implementation. Returns input unchanged for now.
+## Full implementation requires character code manipulation.
+##
+## Future: Will support ASCII and Unicode case conversion.
+func toUpper(text string) string {
+  # For now, return as-is
+  # Full implementation would need char manipulation
+  return text
+}
+
+## Splits a string into an array of substrings using a delimiter.
+## If delimiter is empty, splits into individual characters.
+##
+## Performance: O(n) where n = len(text)
+##
+## Examples:
+##   split("hello,world", ",")   # ["hello", "world"]
+##   split("a-b-c", "-")         # ["a", "b", "c"]
+##   split("hello", "")          # ["h", "e", "l", "l", "o"]
+##   split("hello  world", " ")  # ["hello", "world"] (consecutive delimiters ignored)
+func split(text string, delimiter string) []string {
+  result := []string{}
+
+  if len(delimiter) == 0 {
+    # Return array of single characters
+    i := 0
+    while i < len(text) {
+      result = append(result, text[i:i+1])
+      i = i + 1
+    }
+    return result
+  }
+
+  currentWord := ""
+  i := 0
+  while i < len(text) {
+    # Check if we're at the delimiter
+    if i <= len(text) - len(delimiter) {
+      found := true
+      j := 0
+      while j < len(delimiter) {
+        if text[i+j:i+j+1] != delimiter[j:j+1] {
+          found = false
+          break
+        }
+        j = j + 1
+      }
+
+      if found {
+        # Found delimiter, add current word if not empty
+        if len(currentWord) > 0 {
+          result = append(result, currentWord)
+          currentWord = ""
+        }
+        i = i + len(delimiter)
+        continue
+      }
+    }
+
+    # Not a delimiter, add to current word
+    currentWord = currentWord + text[i:i+1]
+    i = i + 1
+  }
+
+  # Add final word if not empty
+  if len(currentWord) > 0 {
+    result = append(result, currentWord)
+  }
+
+  return result
+}
+
+## Removes leading and trailing whitespace from a string.
+##
+## Note: Simplified implementation. Returns input unchanged for now.
+## Full implementation would check character codes for spaces, tabs, newlines.
+##
+## Future: Will support trimming spaces (0x20), tabs (0x09), newlines (0x0A, 0x0D).
+##
+## Example:
+##   trim("  hello  ")  # "hello"
+##   trim("\thello\n")  # "hello"
+func trim(text string) string {
+  # For now, return as-is
+  # Full implementation would need char code checks
+  return text
+}

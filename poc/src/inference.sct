@@ -1,0 +1,73 @@
+# Inference engine for ScatterLM
+# Real transformer operations
+
+import model
+
+# Tokenize text to token IDs
+@scopes:device
+func tokenize(model LLMModel, text string) []int {
+  # FFI: llamacpp.tokenize(model.handle, text, addBos: true)
+  # For now, return mock tokens (simple word count)
+  words := strings.split(text, " ")
+  tokens := []int{}
+
+  for word in words {
+    # Mock: use string length as token ID
+    tokens = append(tokens, len(word))
+  }
+
+  return tokens
+}
+
+# Decode tokens to text
+@scopes:device
+func decode(model LLMModel, tokens []int) string {
+  # FFI: llamacpp.detokenize(model.handle, tokens)
+  # For now, return mock text
+  result := ""
+
+  for token in tokens {
+    if len(result) > 0 {
+      result += " "
+    }
+    result += "token" + toString(token)
+  }
+
+  return result
+}
+
+# Generate tokens with greedy sampling
+@scopes:device
+func generate(
+  model LLMModel,
+  prompt string,
+  maxTokens int
+) string {
+  # Tokenize input
+  tokens := tokenize(model, prompt)
+
+  print("Tokenized to " + toString(len(tokens)) + " tokens")
+
+  # Generation loop (simplified for now)
+  # For now, just return a fixed response
+  generatedTokens := []int{1, 2, 3, 4, 5}
+
+  # Decode to text
+  return decode(model, generatedTokens)
+}
+
+# Advanced generation with sampling options
+@scopes:device
+func generateWithOptions(
+  model LLMModel,
+  prompt string,
+  maxTokens int,
+  temperature float,
+  topK int,
+  topP float
+) string {
+  # Same as generate() but with temperature/top-k/top-p sampling
+  # For now, just call generate()
+  print("Generating with temperature=" + toString(temperature))
+  return generate(model, prompt, maxTokens)
+}

@@ -1,0 +1,385 @@
+# GGUF Model Loading Bridge
+# Bridges to Nim runtime's GGUF parser and model sharding capabilities
+#
+# This module exposes src/runtime/gguf.nim and src/runtime/model_shard.nim
+# to Scatter code for loading and distributing GGUF models.
+
+# =============================================================================
+# GGUF Types
+# =============================================================================
+
+# GGUF value type enumeration
+type GGUFValueType struct {
+  kind int  # GGUF_TYPE_* constant
+}
+
+# GGUF metadata value (simplified - can be string, int, float, bool, or array)
+type GGUFValue struct {
+  kind int
+  stringVal string
+  intVal int
+  floatVal float
+  boolVal bool
+}
+
+# GGUF tensor information
+type GGUFTensorInfo struct {
+  name string
+  dims []int
+  ggmlType int
+  offset int
+  size int
+}
+
+# Complete GGUF file structure
+type GGUFFile struct {
+  version int
+  tensorCount int
+  metadataCount int
+  metadata []GGUFMetadataEntry
+  tensorInfo []GGUFTensorInfo
+  dataOffset int
+  valid bool
+}
+
+type GGUFMetadataEntry struct {
+  key string
+  value GGUFValue
+}
+
+# =============================================================================
+# GGUF Loading Functions
+# =============================================================================
+
+# Load GGUF file and parse metadata
+@bridge("ggufLoadFile")
+func loadGGUF(path string) GGUFFile {
+  # Bridge to Nim: gguf.loadGGUFFile(path)
+  return GGUFFile{
+    version: 0,
+    tensorCount: 0,
+    metadataCount: 0,
+    metadata: []GGUFMetadataEntry{},
+    tensorInfo: []GGUFTensorInfo{},
+    dataOffset: 0,
+    valid: false
+  }
+}
+
+# Check if GGUF file is valid
+func isValidGGUF(gguf GGUFFile) bool {
+  return gguf.valid
+}
+
+# Get GGUF version
+func getGGUFVersion(gguf GGUFFile) int {
+  return gguf.version
+}
+
+# Get number of tensors
+func getTensorCount(gguf GGUFFile) int {
+  return gguf.tensorCount
+}
+
+# Get tensor info by index
+func getTensorInfo(gguf GGUFFile, index int) GGUFTensorInfo {
+  if index >= 0 && index < len(gguf.tensorInfo) {
+    return gguf.tensorInfo[index]
+  }
+  return GGUFTensorInfo{
+    name: "",
+    dims: []int{},
+    ggmlType: 0,
+    offset: 0,
+    size: 0
+  }
+}
+
+# Get tensor info by name
+@bridge("ggufFindTensor")
+func findTensor(gguf GGUFFile, name string) GGUFTensorInfo {
+  # Bridge to Nim: find tensor by name in gguf.tensorInfo
+  return GGUFTensorInfo{
+    name: "",
+    dims: []int{},
+    ggmlType: 0,
+    offset: 0,
+    size: 0
+  }
+}
+
+# Get metadata value by key
+@bridge("ggufGetMetadata")
+func getMetadata(gguf GGUFFile, key string) GGUFValue {
+  # Bridge to Nim: gguf.metadata[key]
+  return GGUFValue{
+    kind: 0,
+    stringVal: "",
+    intVal: 0,
+    floatVal: 0.0,
+    boolVal: false
+  }
+}
+
+# Get metadata as string (with default)
+@bridge("ggufGetMetadataString")
+func getMetadataString(gguf GGUFFile, key string, defaultVal string) string {
+  # Bridge to Nim: getMetadataStr(metadata, key, default)
+  return defaultVal
+}
+
+# Get metadata as int (with default)
+@bridge("ggufGetMetadataInt")
+func getMetadataInt(gguf GGUFFile, key string, defaultVal int) int {
+  # Bridge to Nim: getMetadataInt(metadata, key, default)
+  return defaultVal
+}
+
+# Get metadata as float (with default)
+@bridge("ggufGetMetadataFloat")
+func getMetadataFloat(gguf GGUFFile, key string, defaultVal float) float {
+  # Bridge to Nim: getMetadataFloat(metadata, key, default)
+  return defaultVal
+}
+
+# =============================================================================
+# Model Topology Analysis
+# =============================================================================
+
+type LayerType struct {
+  kind int  # 0=embedding, 1=transformer, 2=normalization, 3=output
+}
+
+type LayerInfo struct {
+  index int
+  layerType LayerType
+  tensorNames []string
+  tensorOffsets []int
+  tensorSizes []int
+  estimatedMemoryMB int
+  estimatedFlops int
+  dependencies []int
+}
+
+type ModelTopology struct {
+  modelPath string
+  architecture string
+  numLayers int
+  hiddenDim int
+  numHeads int
+  numKVHeads int
+  vocabSize int
+  contextLen int
+  layers []LayerInfo
+  totalMemoryMB int
+  totalParams int
+}
+
+# Analyze GGUF model and extract topology
+@bridge("ggufAnalyzeTopology")
+func analyzeModelTopology(ggufPath string) ModelTopology {
+  # Bridge to Nim: model_shard.analyzeModelTopology(ggufPath)
+  return ModelTopology{
+    modelPath: ggufPath,
+    architecture: "llama",
+    numLayers: 0,
+    hiddenDim: 0,
+    numHeads: 0,
+    numKVHeads: 0,
+    vocabSize: 0,
+    contextLen: 0,
+    layers: []LayerInfo{},
+    totalMemoryMB: 0,
+    totalParams: 0
+  }
+}
+
+# =============================================================================
+# Quantization Support
+# =============================================================================
+
+# GGML quantization types
+const GGML_TYPE_F32 int = 0
+const GGML_TYPE_F16 int = 1
+const GGML_TYPE_Q4_0 int = 2
+const GGML_TYPE_Q4_1 int = 3
+const GGML_TYPE_Q5_0 int = 6
+const GGML_TYPE_Q5_1 int = 7
+const GGML_TYPE_Q8_0 int = 8
+const GGML_TYPE_Q8_1 int = 9
+const GGML_TYPE_Q2_K int = 10
+const GGML_TYPE_Q3_K int = 11
+const GGML_TYPE_Q4_K int = 12
+const GGML_TYPE_Q5_K int = 13
+const GGML_TYPE_Q6_K int = 14
+const GGML_TYPE_Q8_K int = 15
+
+# Quantized tensor data
+type QuantizedTensor struct {
+  data []byte
+  shape []int
+  ggmlType int
+  scale float
+}
+
+# Load quantized tensor from GGUF file
+@bridge("ggufLoadTensor")
+func loadTensorData(ggufPath string, tensorInfo GGUFTensorInfo) []byte {
+  # Bridge to Nim: Load raw tensor bytes from file
+  return []byte{}
+}
+
+# Dequantize Q4_0 to float32
+@bridge("ggufDequantQ4_0")
+func dequantizeQ4_0(data []byte, size int) []float {
+  # Bridge to Nim: ggml Q4_0 dequantization
+  return []float{}
+}
+
+# Dequantize Q4_1 to float32
+@bridge("ggufDequantQ4_1")
+func dequantizeQ4_1(data []byte, size int) []float {
+  # Bridge to Nim: ggml Q4_1 dequantization
+  return []float{}
+}
+
+# Dequantize Q8_0 to float32
+@bridge("ggufDequantQ8_0")
+func dequantizeQ8_0(data []byte, size int) []float {
+  # Bridge to Nim: ggml Q8_0 dequantization
+  return []float{}
+}
+
+# Dequantize Q8_1 to float32
+@bridge("ggufDequantQ8_1")
+func dequantizeQ8_1(data []byte, size int) []float {
+  # Bridge to Nim: ggml Q8_1 dequantization
+  return []float{}
+}
+
+# Generic dequantization (dispatches to appropriate function)
+@bridge("ggufDequantize")
+func dequantize(qtensor QuantizedTensor) []float {
+  # Bridge to Nim: Dequantize based on ggmlType
+  return []float{}
+}
+
+# =============================================================================
+# Layer Distribution
+# =============================================================================
+
+type ShardPlan struct {
+  shardId int
+  nodeId string
+  nodeTier string
+  layers []LayerInfo
+  totalMemoryMB int
+  totalFlops int
+  loadFactor float
+}
+
+# Simple struct for node capabilities (simplified from HiveNode)
+type NodeCapabilities struct {
+  nodeId string
+  tier string
+  memoryFreeMB int
+  cpuCores int
+  hasGPU bool
+}
+
+# Create shard distribution plan
+@bridge("ggufCreateShardPlan")
+func createShardPlan(topology ModelTopology, nodes []NodeCapabilities) []ShardPlan {
+  # Bridge to Nim: model_shard.createShardPlan(coordinator, nodes, hints)
+  return []ShardPlan{}
+}
+
+# =============================================================================
+# Utilities
+# =============================================================================
+
+# Get human-readable size from bytes
+func formatMemorySize(bytes int) string {
+  if bytes < 1024 {
+    return intToString(bytes) + " B"
+  }
+  if bytes < 1024 * 1024 {
+    return intToString(bytes / 1024) + " KB"
+  }
+  if bytes < 1024 * 1024 * 1024 {
+    return intToString(bytes / (1024 * 1024)) + " MB"
+  }
+  return intToString(bytes / (1024 * 1024 * 1024)) + " GB"
+}
+
+# Get quantization type name
+func quantTypeName(ggmlType int) string {
+  if ggmlType == GGML_TYPE_F32 {
+    return "F32"
+  }
+  if ggmlType == GGML_TYPE_F16 {
+    return "F16"
+  }
+  if ggmlType == GGML_TYPE_Q4_0 {
+    return "Q4_0"
+  }
+  if ggmlType == GGML_TYPE_Q4_1 {
+    return "Q4_1"
+  }
+  if ggmlType == GGML_TYPE_Q5_0 {
+    return "Q5_0"
+  }
+  if ggmlType == GGML_TYPE_Q5_1 {
+    return "Q5_1"
+  }
+  if ggmlType == GGML_TYPE_Q8_0 {
+    return "Q8_0"
+  }
+  if ggmlType == GGML_TYPE_Q8_1 {
+    return "Q8_1"
+  }
+  if ggmlType == GGML_TYPE_Q2_K {
+    return "Q2_K"
+  }
+  if ggmlType == GGML_TYPE_Q3_K {
+    return "Q3_K"
+  }
+  if ggmlType == GGML_TYPE_Q4_K {
+    return "Q4_K"
+  }
+  if ggmlType == GGML_TYPE_Q5_K {
+    return "Q5_K"
+  }
+  if ggmlType == GGML_TYPE_Q6_K {
+    return "Q6_K"
+  }
+  if ggmlType == GGML_TYPE_Q8_K {
+    return "Q8_K"
+  }
+  return "Unknown"
+}
+
+# Calculate memory savings from quantization
+func quantizationSavings(ggmlType int) float {
+  if ggmlType == GGML_TYPE_F32 {
+    return 1.0  # No savings
+  }
+  if ggmlType == GGML_TYPE_F16 {
+    return 2.0  # 2x savings
+  }
+  if ggmlType == GGML_TYPE_Q8_0 || ggmlType == GGML_TYPE_Q8_1 || ggmlType == GGML_TYPE_Q8_K {
+    return 4.0  # 4x savings
+  }
+  if ggmlType == GGML_TYPE_Q4_0 || ggmlType == GGML_TYPE_Q4_1 || ggmlType == GGML_TYPE_Q4_K {
+    return 8.0  # 8x savings
+  }
+  if ggmlType == GGML_TYPE_Q2_K {
+    return 16.0  # 16x savings
+  }
+  return 1.0
+}
+
+# Helper functions (import from strings when available)
+func intToString(n int) string {
+  return ""  # Will be provided by strings module
+}

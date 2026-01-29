@@ -1,0 +1,440 @@
+# Scatter Standard Library - GGUF Model Loader
+# Load LLM models in GGUF format (from llama.cpp)
+
+# =============================================================================
+# Types
+# =============================================================================
+
+type GGMLType enum {
+  F32      # 32-bit float
+  F16      # 16-bit float
+  Q4_0     # 4-bit quantization (block size 32)
+  Q4_1     # 4-bit quantization with min/max
+  Q5_0     # 5-bit quantization
+  Q5_1     # 5-bit quantization with min/max
+  Q8_0     # 8-bit quantization
+  Q8_1     # 8-bit quantization with delta
+}
+
+type GGUFHeader struct {
+  magic int        # 0x46554747 ("GGUF")
+  version int      # Format version (usually 3)
+  tensorCount int  # Number of tensors
+  metadataCount int # Number of metadata KV pairs
+}
+
+type MetadataValue struct {
+  valueType int    # Type of value (int, float, string, array, etc.)
+  intValue int
+  floatValue float
+  stringValue string
+  arrayValues []int
+}
+
+type TensorInfo struct {
+  name string
+  dims []int       # Tensor dimensions
+  ggmlType GGMLType
+  offset int       # Offset in file where data starts
+  size int         # Size in bytes
+}
+
+type ModelMetadata struct {
+  architecture string
+  contextLength int
+  embeddingLength int
+  blockCount int
+  attentionHeadCount int
+  feedForwardLength int
+  vocabSize int
+}
+
+type LoaderResult struct {
+  success bool
+  error string
+  model TransformerModel
+}
+
+# =============================================================================
+# GGUF Format Constants
+# =============================================================================
+
+func ggufMagic() int {
+  return 0x46554747  # "GGUF" in hex
+}
+
+func metadataTypeInt() int { return 0 }
+func metadataTypeFloat() int { return 1 }
+func metadataTypeString() int { return 2 }
+func metadataTypeArray() int { return 3 }
+
+# =============================================================================
+# Binary Reading Helpers
+# =============================================================================
+
+# Note: These will be implemented as bridges to Nim runtime
+# For now, they're stubs
+
+func readUInt32(data []byte, offset int) int {
+  # Bridge to Nim: read 4 bytes as uint32, little-endian
+  return 0
+}
+
+func readUInt64(data []byte, offset int) int {
+  # Bridge to Nim: read 8 bytes as uint64, little-endian
+  return 0
+}
+
+func readFloat32(data []byte, offset int) float {
+  # Bridge to Nim: read 4 bytes as float32
+  return 0.0
+}
+
+func readString(data []byte, offset int, length int) string {
+  # Bridge to Nim: read length bytes as string
+  return ""
+}
+
+# =============================================================================
+# GGUF Header Parsing
+# =============================================================================
+
+func parseGGUFHeader(data []byte) GGUFHeader {
+  # Parse GGUF header (first 24 bytes)
+  # Format:
+  # - magic: uint32 (4 bytes)
+  # - version: uint32 (4 bytes)
+  # - tensor_count: uint64 (8 bytes)
+  # - metadata_kv_count: uint64 (8 bytes)
+
+  magic := readUInt32(data, 0)
+  version := readUInt32(data, 4)
+  tensorCount := readUInt64(data, 8)
+  metadataCount := readUInt64(data, 16)
+
+  return GGUFHeader{
+    magic: magic,
+    version: version,
+    tensorCount: tensorCount,
+    metadataCount: metadataCount
+  }
+}
+
+func validateHeader(header GGUFHeader) bool {
+  if header.magic != ggufMagic() {
+    return false
+  }
+  if header.version < 2 || header.version > 3 {
+    return false
+  }
+  return true
+}
+
+# =============================================================================
+# Metadata Parsing
+# =============================================================================
+
+func parseMetadataKey(data []byte, offset int) string {
+  # Metadata key format:
+  # - key_length: uint64 (8 bytes)
+  # - key_data: string (key_length bytes)
+
+  keyLength := readUInt64(data, offset)
+  key := readString(data, offset + 8, keyLength)
+  return key
+}
+
+func parseMetadataValue(data []byte, offset int) MetadataValue {
+  # Metadata value format depends on type
+  valueType := readUInt32(data, offset)
+
+  if valueType == metadataTypeInt() {
+    intVal := readUInt64(data, offset + 4)
+    return MetadataValue{
+      valueType: valueType,
+      intValue: intVal,
+      floatValue: 0.0,
+      stringValue: "",
+      arrayValues: []int{}
+    }
+  }
+
+  if valueType == metadataTypeFloat() {
+    floatVal := readFloat32(data, offset + 4)
+    return MetadataValue{
+      valueType: valueType,
+      intValue: 0,
+      floatValue: floatVal,
+      stringValue: "",
+      arrayValues: []int{}
+    }
+  }
+
+  if valueType == metadataTypeString() {
+    strLen := readUInt64(data, offset + 4)
+    strVal := readString(data, offset + 12, strLen)
+    return MetadataValue{
+      valueType: valueType,
+      intValue: 0,
+      floatValue: 0.0,
+      stringValue: strVal,
+      arrayValues: []int{}
+    }
+  }
+
+  # Default: unknown type
+  return MetadataValue{
+    valueType: valueType,
+    intValue: 0,
+    floatValue: 0.0,
+    stringValue: "",
+    arrayValues: []int{}
+  }
+}
+
+func extractModelConfig(metadata []MetadataValue, keys []string) ModelMetadata {
+  # Extract model configuration from metadata
+
+  config := ModelMetadata{
+    architecture: "llama",
+    contextLength: 2048,
+    embeddingLength: 4096,
+    blockCount: 32,
+    attentionHeadCount: 32,
+    feedForwardLength: 11008,
+    vocabSize: 32000
+  }
+
+  # TODO: Parse metadata and extract values
+  # Keys to look for:
+  # - "llama.context_length" or "general.context_length"
+  # - "llama.embedding_length" or "general.embedding_length"
+  # - "llama.block_count" or "general.block_count"
+  # - "llama.attention.head_count"
+  # - "llama.feed_forward_length"
+  # - "general.architecture"
+
+  return config
+}
+
+# =============================================================================
+# Tensor Parsing
+# =============================================================================
+
+func parseTensorInfo(data []byte, offset int) TensorInfo {
+  # Tensor info format:
+  # - name_length: uint64 (8 bytes)
+  # - name_data: string (name_length bytes)
+  # - n_dimensions: uint32 (4 bytes)
+  # - dimensions: uint64[n_dimensions]
+  # - type: uint32 (4 bytes)
+  # - offset: uint64 (8 bytes)
+
+  nameLen := readUInt64(data, offset)
+  name := readString(data, offset + 8, nameLen)
+
+  currentOffset := offset + 8 + nameLen
+  nDims := readUInt32(data, currentOffset)
+  currentOffset = currentOffset + 4
+
+  # Read dimensions
+  dims := []int{}
+  i := 0
+  while i < nDims {
+    dim := readUInt64(data, currentOffset)
+    dims = append(dims, dim)
+    currentOffset = currentOffset + 8
+    i = i + 1
+  }
+
+  tensorType := readUInt32(data, currentOffset)
+  currentOffset = currentOffset + 4
+
+  tensorOffset := readUInt64(data, currentOffset)
+
+  # Calculate size based on type and dimensions
+  size := calculateTensorSize(dims, tensorType)
+
+  return TensorInfo{
+    name: name,
+    dims: dims,
+    ggmlType: intToGGMLType(tensorType),
+    offset: tensorOffset,
+    size: size
+  }
+}
+
+func intToGGMLType(typeInt int) GGMLType {
+  if typeInt == 0 {
+    return GGMLType.F32
+  }
+  if typeInt == 1 {
+    return GGMLType.F16
+  }
+  if typeInt == 2 {
+    return GGMLType.Q4_0
+  }
+  if typeInt == 3 {
+    return GGMLType.Q4_1
+  }
+  if typeInt == 6 {
+    return GGMLType.Q5_0
+  }
+  if typeInt == 7 {
+    return GGMLType.Q5_1
+  }
+  if typeInt == 8 {
+    return GGMLType.Q8_0
+  }
+  # Default to F32
+  return GGMLType.F32
+}
+
+func calculateTensorSize(dims []int, tensorType int) int {
+  # Calculate total elements
+  totalElements := 1
+  i := 0
+  while i < len(dims) {
+    totalElements = totalElements * dims[i]
+    i = i + 1
+  }
+
+  # Size depends on quantization type
+  # Q4_0: 4 bits per value + scales
+  # Q8_0: 8 bits per value + scales
+  # F32: 32 bits (4 bytes) per value
+  # F16: 16 bits (2 bytes) per value
+
+  if tensorType == 0 {
+    # F32
+    return totalElements * 4
+  }
+  if tensorType == 1 {
+    # F16
+    return totalElements * 2
+  }
+  if tensorType == 2 {
+    # Q4_0: block_size=32, each block has 32*4bits + scale (float32)
+    numBlocks := (totalElements + 31) / 32
+    return numBlocks * (16 + 4)  # 16 bytes for values + 4 bytes for scale
+  }
+  if tensorType == 8 {
+    # Q8_0: similar to Q4_0 but 8 bits
+    numBlocks := (totalElements + 31) / 32
+    return numBlocks * (32 + 4)
+  }
+
+  # Default: assume F32
+  return totalElements * 4
+}
+
+# =============================================================================
+# Model Building
+# =============================================================================
+
+func buildModelFromTensors(config ModelMetadata, tensors []TensorInfo) TransformerModel {
+  # Build TransformerModel from loaded tensors
+
+  # Note: This requires matching tensor names to model structure
+  # Example tensor names:
+  # - "token_embd.weight" -> embedding table
+  # - "blk.0.attn_q.weight" -> layer 0 query weights
+  # - "blk.0.attn_k.weight" -> layer 0 key weights
+  # - "blk.0.attn_v.weight" -> layer 0 value weights
+  # - "blk.0.ffn_up.weight" -> layer 0 FFN up projection
+  # - etc.
+
+  # TODO: Implement tensor mapping
+  # For now, create empty model with config
+
+  model := TransformerModel{
+    config: ModelConfig{
+      vocabSize: config.vocabSize,
+      hiddenSize: config.embeddingLength,
+      numLayers: config.blockCount,
+      numHeads: config.attentionHeadCount,
+      maxSeqLen: config.contextLength,
+      ffnHiddenSize: config.feedForwardLength,
+      useQuantization: true,
+      quantBits: 4
+    },
+    embedding: Tensor{data: []float{}, shape: []int{}, size: 0},
+    layers: []TransformerLayer{},
+    outputNorm: LayerNormWeights{
+      gamma: Tensor{data: []float{}, shape: []int{}, size: 0},
+      beta: Tensor{data: []float{}, shape: []int{}, size: 0}
+    },
+    outputWeight: Tensor{data: []float{}, shape: []int{}, size: 0}
+  }
+
+  return model
+}
+
+# =============================================================================
+# Main Loading Function
+# =============================================================================
+
+func loadGGUF(path string) TransformerModel {
+  # Main entry point for loading GGUF models
+  # This will be implemented as a bridge to Nim
+
+  # Steps:
+  # 1. Read entire file (or memory-map it)
+  # 2. Parse header
+  # 3. Parse metadata
+  # 4. Parse tensor info
+  # 5. Load tensor data (quantized)
+  # 6. Build model structure
+
+  # For now, return empty model
+  return TransformerModel{
+    config: ModelConfig{
+      vocabSize: 32000,
+      hiddenSize: 4096,
+      numLayers: 32,
+      numHeads: 32,
+      maxSeqLen: 2048,
+      ffnHiddenSize: 11008,
+      useQuantization: true,
+      quantBits: 4
+    },
+    embedding: Tensor{data: []float{}, shape: []int{}, size: 0},
+    layers: []TransformerLayer{},
+    outputNorm: LayerNormWeights{
+      gamma: Tensor{data: []float{}, shape: []int{}, size: 0},
+      beta: Tensor{data: []float{}, shape: []int{}, size: 0}
+    },
+    outputWeight: Tensor{data: []float{}, shape: []int{}, size: 0}
+  }
+}
+
+# =============================================================================
+# Testing & Utilities
+# =============================================================================
+
+func testGGUFLoading() {
+  print("=== GGUF Loader Test ===")
+  print("")
+
+  print("GGUF Format:")
+  print("  Magic: 0x46554747 (GGUF)")
+  print("  Version: 3")
+  print("  Structure:")
+  print("    - Header (24 bytes)")
+  print("    - Metadata KV pairs")
+  print("    - Tensor info")
+  print("    - Tensor data (quantized)")
+  print("")
+
+  print("Supported quantization formats:")
+  print("  - Q4_0: 4-bit, block size 32")
+  print("  - Q4_1: 4-bit with min/max")
+  print("  - Q8_0: 8-bit, block size 32")
+  print("  - F16: 16-bit float")
+  print("  - F32: 32-bit float")
+  print("")
+
+  print("Example usage:")
+  print("  model := loadGGUF('models/tinyllama-1.1b.gguf')")
+  print("  # Model loaded with quantized weights!")
+}
