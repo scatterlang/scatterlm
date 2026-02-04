@@ -2,8 +2,15 @@
 ## Loads TinyLlama and performs forward pass
 ## Exposes simple API for Scatter
 
-import streams, json, math, sequtils, strutils, random, algorithm, tables
+import math, strutils, random, algorithm, tables
 import gguf, gguf_tensors, math_ops
+import distributed_kv_cache
+
+# Import common types from model_shard_loader to ensure compatibility
+from model_shard_loader import TransformerConfig, TransformerLayer,
+                               AttentionWeights, FFNWeights
+
+export TransformerConfig, TransformerLayer, AttentionWeights, FFNWeights
 
 type
   Tokenizer* = object
@@ -11,34 +18,6 @@ type
     vocabSize*: int
     bosToken*: int
     eosToken*: int
-
-  TransformerConfig* = object
-    nLayers*: int
-    nHeads*: int
-    nHeadKV*: int
-    embedDim*: int
-    ffnDim*: int
-    vocabSize*: int
-    maxSeqLen*: int
-    normEps*: float32
-    ropeFreqBase*: float32
-
-  AttentionWeights* = object
-    wq*: seq[float32]
-    wk*: seq[float32]
-    wv*: seq[float32]
-    wo*: seq[float32]
-
-  FFNWeights* = object
-    wGate*: seq[float32]
-    wUp*: seq[float32]
-    wDown*: seq[float32]
-
-  TransformerLayer* = object
-    attnNorm*: seq[float32]
-    attn*: AttentionWeights
-    ffnNorm*: seq[float32]
-    ffn*: FFNWeights
 
   LLMModel* = object
     config*: TransformerConfig
@@ -94,6 +73,9 @@ proc loadLayer*(filePath: string, gguf: GGUFFile, layerIdx: int,
   result.ffn.wGate = loadTensorData(filePath, gguf.tensorInfo[wGateIdx], dataOffset)
   result.ffn.wUp = loadTensorData(filePath, gguf.tensorInfo[wUpIdx], dataOffset)
   result.ffn.wDown = loadTensorData(filePath, gguf.tensorInfo[wDownIdx], dataOffset)
+
+  # Note: TinyLlama norm weights are stored as-is (small values ~0.006 for attn_norm)
+  # Do NOT add +1 offset - the model is designed to work with these small gamma values
 
 proc loadModel*(filePath: string, fullModel: bool = false): LLMModel =
   ## Load complete TinyLlama model from GGUF
@@ -223,6 +205,132 @@ proc decodeOne*(tokenizer: Tokenizer, token: int): string =
   return tokenizer.vocab[token]
 
 # ==============================================================================
+# Tokenizer Encoding (Text to Tokens)
+# ==============================================================================
+
+type
+  TokenizerEncoder* = object
+    tokenizer*: Tokenizer
+    tokenToId*: Table[string, int]
+    initialized*: bool
+
+var globalEncoder*: TokenizerEncoder
+
+proc initEncoder*(tokenizer: Tokenizer): TokenizerEncoder =
+  ## Initialize encoder with reverse lookup table
+  result.tokenizer = tokenizer
+  result.tokenToId = initTable[string, int]()
+
+  # Build token -> id mapping
+  for id, token in tokenizer.vocab:
+    result.tokenToId[token] = id
+
+    # Also add version without SentencePiece space marker
+    if token.len > 0 and token[0] == '\xe2':  # ▁ in UTF-8
+      let plainToken = token.replace("▁", "")
+      if plainToken.len > 0 and not result.tokenToId.hasKey(plainToken):
+        result.tokenToId[plainToken] = id
+
+  result.initialized = true
+
+proc findLongestMatch(encoder: TokenizerEncoder, text: string, startPos: int): tuple[tokenId: int, length: int] =
+  ## Find the longest matching token starting at position
+  result = (tokenId: -1, length: 0)
+
+  # Try progressively shorter substrings
+  let maxLen = min(text.len - startPos, 32)  # Max token length
+  for length in countdown(maxLen, 1):
+    let substr = text[startPos..<startPos + length]
+
+    # Check with SentencePiece space prefix if at word boundary
+    var candidate = substr
+    if startPos == 0 or text[startPos - 1] == ' ':
+      candidate = "▁" & substr
+
+    if encoder.tokenToId.hasKey(candidate):
+      return (encoder.tokenToId[candidate], length)
+
+    # Try without space prefix
+    if encoder.tokenToId.hasKey(substr):
+      return (encoder.tokenToId[substr], length)
+
+  # No match found - return unknown token for single char
+  if encoder.tokenizer.vocabSize > 0:
+    return (0, 1)  # UNK token
+  else:
+    return (-1, 1)
+
+proc encode*(tokenizer: Tokenizer, text: string, addBos: bool = true): seq[int] =
+  ## Convert text to token IDs
+  ## Uses greedy longest-match tokenization (simplified BPE)
+
+  # Initialize encoder if needed
+  if not globalEncoder.initialized or globalEncoder.tokenizer.vocabSize != tokenizer.vocabSize:
+    globalEncoder = initEncoder(tokenizer)
+
+  result = @[]
+
+  # Add BOS token
+  if addBos:
+    result.add(tokenizer.bosToken)
+
+  # Preprocess text - normalize spaces
+  var normalized = text.strip()
+
+  # Tokenize using greedy longest-match
+  var pos = 0
+  while pos < normalized.len:
+    # Skip space (will be encoded as part of next token with ▁ prefix)
+    if normalized[pos] == ' ':
+      pos += 1
+      continue
+
+    let (tokenId, matchLen) = findLongestMatch(globalEncoder, normalized, pos)
+
+    if tokenId >= 0:
+      result.add(tokenId)
+    else:
+      # Fallback: encode as byte tokens
+      let byteVal = int(normalized[pos])
+      let hexToken = "<0x" & toHex(byteVal, 2) & ">"
+      if globalEncoder.tokenToId.hasKey(hexToken):
+        result.add(globalEncoder.tokenToId[hexToken])
+      else:
+        result.add(0)  # UNK
+
+    pos += matchLen
+
+proc encodeMessages*(tokenizer: Tokenizer, messages: seq[tuple[role: string, content: string]]): seq[int] =
+  ## Encode chat messages using LLaMA/Mistral chat template
+  ## Format: <s>[INST] {system}\n{user} [/INST] {assistant}</s>
+
+  result = @[tokenizer.bosToken]
+
+  var hasSystem = false
+  var systemContent = ""
+
+  for msg in messages:
+    case msg.role
+    of "system":
+      hasSystem = true
+      systemContent = msg.content
+
+    of "user":
+      # Start instruction
+      if hasSystem:
+        result.add(tokenizer.encode("<<SYS>>\n" & systemContent & "\n<</SYS>>\n\n", addBos = false))
+        hasSystem = false
+
+      result.add(tokenizer.encode("[INST] " & msg.content & " [/INST]", addBos = false))
+
+    of "assistant":
+      result.add(tokenizer.encode(msg.content, addBos = false))
+      result.add(tokenizer.eosToken)
+
+    else:
+      discard
+
+# ==============================================================================
 # Inference - Full Forward Pass with Attention
 # ==============================================================================
 
@@ -240,56 +348,239 @@ proc forwardAttention*(x: seq[float32], layer: TransformerLayer,
   var k = newSeq[float32](config.nHeadKV * headDim)  # [nHeadKV * headDim] - GQA
   var v = newSeq[float32](config.nHeadKV * headDim)  # [nHeadKV * headDim] - GQA
 
-  # Q projection: q = x @ wq.T
+  # Q projection: q = x @ wq
+  # GGUF wq dims=[embedDim, embedDim] = [in_features, out_features] column-major
+  # wq[in, out] = data[in + out * embedDim]
+  # q[out] = sum_in(x[in] * wq[in, out]) = sum_in(x[in] * wq[in + out * embedDim])
   for i in 0..<config.embedDim:
     var sum = 0.0'f32
     for j in 0..<config.embedDim:
-      sum += x[j] * layer.attn.wq[i * config.embedDim + j]
+      sum += x[j] * layer.attn.wq[j + i * config.embedDim]
     q[i] = sum
 
-  # K projection: k = x @ wk.T (GQA: smaller dimension)
+  # K projection: k = x @ wk (GQA: smaller output dimension)
+  # GGUF wk dims=[embedDim, kDim] = [in_features, out_features]
+  # wk[in, out] = data[in + out * embedDim]
   let kDim = config.nHeadKV * headDim
   for i in 0..<kDim:
     var sum = 0.0'f32
     for j in 0..<config.embedDim:
-      sum += x[j] * layer.attn.wk[i * config.embedDim + j]
+      sum += x[j] * layer.attn.wk[j + i * config.embedDim]
     k[i] = sum
 
-  # V projection: v = x @ wv.T (GQA: smaller dimension)
+  # V projection: v = x @ wv (GQA: smaller output dimension)
+  # GGUF wv dims=[embedDim, kDim]
   for i in 0..<kDim:
     var sum = 0.0'f32
     for j in 0..<config.embedDim:
-      sum += x[j] * layer.attn.wv[i * config.embedDim + j]
+      sum += x[j] * layer.attn.wv[j + i * config.embedDim]
     v[i] = sum
 
-  # Apply RoPE to Q and K
-  ropeImpl(cast[ptr UncheckedArray[float32]](addr q[0]),
-           cast[ptr UncheckedArray[float32]](addr k[0]),
-           1,  # seqLen = 1 (single token)
-           headDim,
-           config.nHeads,
-           config.ropeFreqBase)
+  # Apply RoPE to Q and K separately with correct position
+  # GQA: Q has nHeads, K has nHeadKV (fewer heads)
+  ropeApplySingle(cast[ptr UncheckedArray[float32]](addr q[0]),
+                  pos, headDim, config.nHeads, config.ropeFreqBase)
+  ropeApplySingle(cast[ptr UncheckedArray[float32]](addr k[0]),
+                  pos, headDim, config.nHeadKV, config.ropeFreqBase)
 
-  # Simplified attention for single token (no need for full attention matrix)
-  # For multi-token, would compute Q @ K.T, apply softmax, then multiply by V
-  # For single token inference, we can use the K/V directly
+  # Self-attention for single token (position pos)
+  # For single token: attention_weights = softmax(Q·K^T / √headDim) = [1.0]
+  # So output = 1.0 * V = V (no attention weighting needed for single pos)
+  # We still need to properly scale by √headDim for the QK product
+
+  let scale = 1.0'f32 / sqrt(float32(headDim))
   var attnOut = newSeq[float32](config.embedDim)
 
-  # Simplified: Just use the projected values scaled
-  # In full implementation with KV cache, would do proper attention
-  for i in 0..<config.embedDim:
-    let headIdx = i div headDim
-    let kvHeadIdx = headIdx div (config.nHeads div config.nHeadKV)  # GQA mapping
-    let dimInHead = i mod headDim
-    let kvIdx = kvHeadIdx * headDim + dimInHead
-    attnOut[i] = v[kvIdx] * 0.5  # Simplified attention output
+  # For each query head, compute attention output
+  for h in 0..<config.nHeads:
+    let kvHeadIdx = h div (config.nHeads div config.nHeadKV)  # GQA mapping
+    let qOffset = h * headDim
+    let kvOffset = kvHeadIdx * headDim
 
-  # Output projection: out = attnOut @ wo.T
+    # For single token: attn_score = Q·K^T * scale
+    var score = 0.0'f32
+    for d in 0..<headDim:
+      score += q[qOffset + d] * k[kvOffset + d]
+    score = score * scale
+
+    # Softmax of single value = 1.0, so attention weight is always 1.0
+    # Therefore attnOut = V directly
+    for d in 0..<headDim:
+      attnOut[qOffset + d] = v[kvOffset + d]
+
+  # Output projection: out = attnOut @ wo
+  # GGUF wo dims=[embedDim, embedDim] = [in_features, out_features]
+  # wo[in, out] = data[in + out * embedDim]
   result = newSeq[float32](config.embedDim)
   for i in 0..<config.embedDim:
     var sum = 0.0'f32
     for j in 0..<config.embedDim:
-      sum += attnOut[j] * layer.attn.wo[i * config.embedDim + j]
+      sum += attnOut[j] * layer.attn.wo[j + i * config.embedDim]
+    result[i] = sum
+
+var g_debugAttn* = false  # Global debug flag for attention
+
+proc forwardAttentionWithKVCache*(x: seq[float32], layer: TransformerLayer,
+                                   config: TransformerConfig, pos: int,
+                                   layerCache: var LayerKVCache): seq[float32] =
+  ## Attention with KV-cache for efficient multi-token generation
+  ## Caches K/V projections for each position to avoid recomputation
+  ##
+  ## x: input [embedDim]
+  ## layer: transformer layer weights
+  ## config: model configuration
+  ## pos: position in sequence (for RoPE)
+  ## layerCache: per-layer KV cache (mutated to append new K/V)
+  ## Returns: attention output [embedDim]
+
+  let headDim = config.embedDim div config.nHeads
+  let kDim = config.nHeadKV * headDim
+
+  # Q/K/V projections for current token
+  # GGUF stores weights as [in_features, out_features] in column-major
+  # W[in, out] = data[in + out * in_features]
+  var q = newSeq[float32](config.embedDim)
+  var k = newSeq[float32](kDim)
+  var v = newSeq[float32](kDim)
+
+  # Q projection: wq[j, i] = wq[j + i * embedDim]
+  for i in 0..<config.embedDim:
+    var sum = 0.0'f32
+    for j in 0..<config.embedDim:
+      sum += x[j] * layer.attn.wq[j + i * config.embedDim]
+    q[i] = sum
+
+  # K projection: wk[j, i] = wk[j + i * embedDim]
+  for i in 0..<kDim:
+    var sum = 0.0'f32
+    for j in 0..<config.embedDim:
+      sum += x[j] * layer.attn.wk[j + i * config.embedDim]
+    k[i] = sum
+
+  # V projection: wv[j, i] = wv[j + i * embedDim]
+  for i in 0..<kDim:
+    var sum = 0.0'f32
+    for j in 0..<config.embedDim:
+      sum += x[j] * layer.attn.wv[j + i * config.embedDim]
+    v[i] = sum
+
+  # Debug: Print Q/K before RoPE
+  if g_debugAttn and layerCache.layerIndex == 0 and pos < 3:
+    var qNormBefore = 0.0'f32
+    var kNormBefore = 0.0'f32
+    for d in 0..<headDim:
+      qNormBefore += q[d] * q[d]
+      kNormBefore += k[d] * k[d]
+    echo "  Before RoPE pos=", pos, ": Q[0..3]=", q[0], ",", q[1], ",", q[2], ",", q[3],
+         " | K[0..3]=", k[0], ",", k[1], ",", k[2], ",", k[3]
+    echo "    Q head0 norm=", formatFloat(sqrt(qNormBefore), ffDecimal, 4),
+         " K head0 norm=", formatFloat(sqrt(kNormBefore), ffDecimal, 4)
+
+  # Apply RoPE to Q and K separately with correct position
+  # GQA: Q has nHeads, K has nHeadKV (fewer heads)
+  ropeApplySingle(cast[ptr UncheckedArray[float32]](addr q[0]),
+                  pos, headDim, config.nHeads, config.ropeFreqBase)
+  ropeApplySingle(cast[ptr UncheckedArray[float32]](addr k[0]),
+                  pos, headDim, config.nHeadKV, config.ropeFreqBase)
+
+  # Debug: Print Q/K after RoPE
+  if g_debugAttn and layerCache.layerIndex == 0 and pos < 3:
+    var qNormAfter = 0.0'f32
+    var kNormAfter = 0.0'f32
+    for d in 0..<headDim:
+      qNormAfter += q[d] * q[d]
+      kNormAfter += k[d] * k[d]
+    echo "  After RoPE pos=", pos, ": Q[0..3]=", q[0], ",", q[1], ",", q[2], ",", q[3],
+         " | K[0..3]=", k[0], ",", k[1], ",", k[2], ",", k[3]
+    echo "    Q head0 norm=", formatFloat(sqrt(qNormAfter), ffDecimal, 4),
+         " K head0 norm=", formatFloat(sqrt(kNormAfter), ffDecimal, 4)
+
+  # Append current K/V to cache
+  layerCache.appendKV(k, v)
+
+  # Now compute attention over all cached K/V
+  let seqLen = layerCache.seqLen
+  let scale = 1.0'f32 / sqrt(float32(headDim))
+
+  var attnOut = newSeq[float32](config.embedDim)
+
+  # Process each query head
+  for h in 0..<config.nHeads:
+    let kvHeadIdx = h div (config.nHeads div config.nHeadKV)  # GQA mapping
+    let qOffset = h * headDim
+    let kvOffset = kvHeadIdx * headDim
+
+    # Compute attention scores for this head: q @ K_cache.T
+    var scores = newSeq[float32](seqLen)
+    for t in 0..<seqLen:
+      var score = 0.0'f32
+      let cachedK = layerCache.keys[t]
+      for d in 0..<headDim:
+        score += q[qOffset + d] * cachedK[kvOffset + d]
+      scores[t] = score * scale
+
+    # Debug: print raw scores before softmax for first head of first layer
+    if g_debugAttn and h == 0 and layerCache.layerIndex == 0 and pos < 5:
+      var debugStr = "  RAW scores pos=" & $pos & ": ["
+      for t in 0..<min(seqLen, 8):
+        debugStr.add(formatFloat(scores[t], ffDecimal, 4))
+        if t < min(seqLen, 8) - 1:
+          debugStr.add(", ")
+      debugStr.add("]")
+      echo debugStr
+      # Also print Q and K norms to check
+      var qNorm = 0.0'f32
+      for d in 0..<headDim:
+        qNorm += q[qOffset + d] * q[qOffset + d]
+      qNorm = sqrt(qNorm)
+      var kNorm = 0.0'f32
+      let cachedK0 = layerCache.keys[0]
+      for d in 0..<headDim:
+        kNorm += cachedK0[kvOffset + d] * cachedK0[kvOffset + d]
+      kNorm = sqrt(kNorm)
+      echo "  Q norm: ", formatFloat(qNorm, ffDecimal, 4), " K[0] norm: ", formatFloat(kNorm, ffDecimal, 4)
+
+    # Softmax over scores
+    var maxScore = scores[0]
+    for t in 1..<seqLen:
+      if scores[t] > maxScore:
+        maxScore = scores[t]
+
+    var sumExp = 0.0'f32
+    for t in 0..<seqLen:
+      scores[t] = exp(scores[t] - maxScore)
+      sumExp += scores[t]
+
+    for t in 0..<seqLen:
+      scores[t] /= sumExp
+
+    # Debug: print attention distribution for first head of first layer
+    if g_debugAttn and h == 0 and layerCache.layerIndex == 0:
+      var debugStr = "  Attn[L0,H0] pos=" & $pos & " scores=["
+      for t in 0..<min(seqLen, 8):
+        debugStr.add(formatFloat(scores[t], ffDecimal, 3))
+        if t < min(seqLen, 8) - 1:
+          debugStr.add(", ")
+      if seqLen > 8:
+        debugStr.add(", ...")
+      debugStr.add("]")
+      echo debugStr
+
+    # Weighted sum of V: attn_weights @ V_cache
+    for d in 0..<headDim:
+      var sum = 0.0'f32
+      for t in 0..<seqLen:
+        let cachedV = layerCache.values[t]
+        sum += scores[t] * cachedV[kvOffset + d]
+      attnOut[qOffset + d] = sum
+
+  # Output projection: out = attnOut @ wo
+  # GGUF wo dims=[embedDim, embedDim] = [in_features, out_features]
+  result = newSeq[float32](config.embedDim)
+  for i in 0..<config.embedDim:
+    var sum = 0.0'f32
+    for j in 0..<config.embedDim:
+      sum += attnOut[j] * layer.attn.wo[j + i * config.embedDim]
     result[i] = sum
 
 proc forwardFFN*(x: seq[float32], layer: TransformerLayer,
@@ -298,107 +589,259 @@ proc forwardFFN*(x: seq[float32], layer: TransformerLayer,
   ## x: input [embedDim]
   ## Returns: FFN output [embedDim]
 
-  # Gate projection: gate = x @ wGate.T
+  # Gate projection: gate = x @ wGate
+  # GGUF wGate: dims=[embedDim, ffnDim] = [in_features, out_features]
+  # wGate[in, out] = data[in + out * embedDim]
   var gate = newSeq[float32](config.ffnDim)
   for i in 0..<config.ffnDim:
     var sum = 0.0'f32
     for j in 0..<config.embedDim:
-      sum += x[j] * layer.ffn.wGate[i * config.embedDim + j]
+      sum += x[j] * layer.ffn.wGate[j + i * config.embedDim]
     gate[i] = sum
 
-  # Up projection: up = x @ wUp.T
+  # Up projection: up = x @ wUp
+  # GGUF wUp: dims=[embedDim, ffnDim] = [in_features, out_features]
   var up = newSeq[float32](config.ffnDim)
   for i in 0..<config.ffnDim:
     var sum = 0.0'f32
     for j in 0..<config.embedDim:
-      sum += x[j] * layer.ffn.wUp[i * config.embedDim + j]
+      sum += x[j] * layer.ffn.wUp[j + i * config.embedDim]
     up[i] = sum
 
-  # SwiGLU: gate * silu(up)
-  # silu(x) = x * sigmoid(x) ≈ x * tanh(x) for simplification
+  # SwiGLU: hidden = silu(gate) * up
+  # silu(x) = x * sigmoid(x)
+  # LLaMA FFN: (silu(x @ W_gate) * (x @ W_up)) @ W_down
   var hidden = newSeq[float32](config.ffnDim)
   for i in 0..<config.ffnDim:
-    let silu = up[i] * tanh(up[i])  # Approximation of SwiGLU
-    hidden[i] = gate[i] * silu
+    let sigmoid = 1.0'f32 / (1.0'f32 + exp(-gate[i]))
+    let siluGate = gate[i] * sigmoid
+    hidden[i] = siluGate * up[i]
 
-  # Down projection: out = hidden @ wDown.T
+  # Down projection: out = hidden @ wDown
+  # GGUF wDown: dims=[ffnDim, embedDim] = [in_features, out_features]
+  # wDown[in, out] = data[in + out * ffnDim]
   result = newSeq[float32](config.embedDim)
   for i in 0..<config.embedDim:
     var sum = 0.0'f32
     for j in 0..<config.ffnDim:
-      sum += hidden[j] * layer.ffn.wDown[i * config.ffnDim + j]
+      sum += hidden[j] * layer.ffn.wDown[j + i * config.ffnDim]
     result[i] = sum
+
+# ==============================================================================
+# Modular Forward Pass Components (for distributed inference)
+# ==============================================================================
+
+proc embedToken*(embeddings: seq[float32], tokenId: int, embedDim: int): seq[float32] =
+  ## Extract embedding vector for a single token
+  ## Used by first node in pipeline parallelism
+  ##
+  ## embeddings: GGUF dims=[embedDim, vocabSize] stored column-major
+  ## emb[dim, token] = data[dim + token * embedDim]
+  ## tokenId: token ID to lookup
+  ## embedDim: embedding dimension
+  ## Returns: hidden state [embedDim]
+
+  result = newSeq[float32](embedDim)
+  # Column-major: emb[dim, token] = data[dim + token * embedDim]
+  for i in 0..<embedDim:
+    result[i] = embeddings[i + tokenId * embedDim]
+
+proc embedTokenFromModel*(model: LLMModel, tokenId: int): seq[float32] =
+  ## Convenience wrapper for embedToken using model
+  embedToken(model.embeddings, tokenId, model.config.embedDim)
+
+proc forwardSingleLayer*(x: seq[float32], layer: TransformerLayer,
+                          config: TransformerConfig, pos: int = 0): seq[float32] =
+  ## Forward pass through a single transformer layer
+  ## Used for processing individual layers in distributed setting
+  ##
+  ## x: input hidden state [embedDim]
+  ## layer: transformer layer weights
+  ## config: model configuration
+  ## pos: position in sequence (for RoPE)
+  ## Returns: output hidden state [embedDim]
+
+  result = x  # Start with input for residual connections
+
+  # Pre-attention norm
+  var xNorm = newSeq[float32](config.embedDim)
+  rmsnormImpl(cast[ptr UncheckedArray[float32]](addr result[0]),
+              cast[ptr UncheckedArray[float32]](addr layer.attnNorm[0]),
+              cast[ptr UncheckedArray[float32]](addr xNorm[0]),
+              config.embedDim, config.normEps)
+
+  # Attention
+  let attnOut = forwardAttention(xNorm, layer, config, pos)
+
+  # Residual connection #1
+  for i in 0..<config.embedDim:
+    result[i] = result[i] + attnOut[i]
+
+  # Pre-FFN norm
+  rmsnormImpl(cast[ptr UncheckedArray[float32]](addr result[0]),
+              cast[ptr UncheckedArray[float32]](addr layer.ffnNorm[0]),
+              cast[ptr UncheckedArray[float32]](addr xNorm[0]),
+              config.embedDim, config.normEps)
+
+  # FFN
+  let ffnOut = forwardFFN(xNorm, layer, config)
+
+  # Residual connection #2
+  for i in 0..<config.embedDim:
+    result[i] = result[i] + ffnOut[i]
+
+proc forwardLayers*(x: seq[float32], layers: seq[TransformerLayer],
+                     config: TransformerConfig, startPos: int = 0,
+                     verbose: bool = false): seq[float32] =
+  ## Forward pass through multiple transformer layers
+  ## Core function for pipeline parallelism - each node processes its assigned layers
+  ##
+  ## x: input hidden state [embedDim]
+  ## layers: sequence of transformer layers to process
+  ## config: model configuration
+  ## startPos: starting position in sequence (for RoPE)
+  ## verbose: print progress
+  ## Returns: output hidden state [embedDim]
+
+  result = x
+
+  for layerIdx, layer in layers:
+    if verbose and (layerIdx mod 5 == 0 or layerIdx == layers.len - 1):
+      echo "  Processing layer ", layerIdx, "..."
+
+    result = forwardSingleLayer(result, layer, config, startPos)
+
+proc forwardSingleLayerWithKVCache*(x: seq[float32], layer: TransformerLayer,
+                                     config: TransformerConfig, pos: int,
+                                     layerCache: var LayerKVCache): seq[float32] =
+  ## Forward pass through a single transformer layer with KV-cache
+  ## Uses cached K/V for efficient attention computation
+  ##
+  ## x: input hidden state [embedDim]
+  ## layer: transformer layer weights
+  ## config: model configuration
+  ## pos: position in sequence (for RoPE)
+  ## layerCache: per-layer KV cache (mutated)
+  ## Returns: output hidden state [embedDim]
+
+  result = x  # Start with input for residual connections
+
+  # Pre-attention norm
+  var xNorm = newSeq[float32](config.embedDim)
+  rmsnormImpl(cast[ptr UncheckedArray[float32]](addr result[0]),
+              cast[ptr UncheckedArray[float32]](addr layer.attnNorm[0]),
+              cast[ptr UncheckedArray[float32]](addr xNorm[0]),
+              config.embedDim, config.normEps)
+
+  # Attention with KV-cache
+  let attnOut = forwardAttentionWithKVCache(xNorm, layer, config, pos, layerCache)
+
+  # Residual connection #1
+  for i in 0..<config.embedDim:
+    result[i] = result[i] + attnOut[i]
+
+  # Pre-FFN norm
+  rmsnormImpl(cast[ptr UncheckedArray[float32]](addr result[0]),
+              cast[ptr UncheckedArray[float32]](addr layer.ffnNorm[0]),
+              cast[ptr UncheckedArray[float32]](addr xNorm[0]),
+              config.embedDim, config.normEps)
+
+  # FFN
+  let ffnOut = forwardFFN(xNorm, layer, config)
+
+  # Residual connection #2
+  for i in 0..<config.embedDim:
+    result[i] = result[i] + ffnOut[i]
+
+proc forwardLayersWithKVCache*(x: seq[float32], layers: seq[TransformerLayer],
+                                config: TransformerConfig, pos: int,
+                                sessionCache: var SessionKVCache,
+                                startLayerIdx: int = 0,
+                                verbose: bool = false): seq[float32] =
+  ## Forward pass through multiple transformer layers with KV-cache
+  ## Used for efficient multi-token generation
+  ##
+  ## x: input hidden state [embedDim]
+  ## layers: sequence of transformer layers to process
+  ## config: model configuration
+  ## pos: position in sequence (current token position)
+  ## sessionCache: session-level KV cache (mutated)
+  ## startLayerIdx: global layer index of first layer (for distributed)
+  ## verbose: print progress
+  ## Returns: output hidden state [embedDim]
+
+  result = x
+
+  for localIdx, layer in layers:
+    let globalIdx = startLayerIdx + localIdx
+
+    if verbose and (localIdx mod 5 == 0 or localIdx == layers.len - 1):
+      echo "  Processing layer ", globalIdx, " (pos=", pos, ")..."
+
+    var layerCache = sessionCache.getOrCreateLayer(globalIdx)
+    result = forwardSingleLayerWithKVCache(result, layer, config, pos, layerCache)
+    sessionCache.layers[globalIdx] = layerCache
+
+proc projectToVocab*(x: seq[float32], outputNorm: seq[float32],
+                      outputWeights: seq[float32], config: TransformerConfig): seq[float32] =
+  ## Apply final normalization and project to vocabulary
+  ## Used by last node in pipeline parallelism
+  ##
+  ## x: hidden state [embedDim]
+  ## outputNorm: final layer norm weights [embedDim]
+  ## outputWeights: LM head weights [vocabSize * embedDim]
+  ## config: model configuration
+  ## Returns: logits [vocabSize]
+
+  # Final norm
+  var xNorm = newSeq[float32](config.embedDim)
+  rmsnormImpl(cast[ptr UncheckedArray[float32]](addr x[0]),
+              cast[ptr UncheckedArray[float32]](addr outputNorm[0]),
+              cast[ptr UncheckedArray[float32]](addr xNorm[0]),
+              config.embedDim, config.normEps)
+
+  # Output projection (LM head)
+  # GGUF output.weight: dims=[embedDim, vocabSize] = [in_features, out_features]
+  # W[in, out] = data[in + out * embedDim]
+  result = newSeq[float32](config.vocabSize)
+  for vocab_i in 0..<config.vocabSize:
+    var sum = 0.0'f32
+    for dim_i in 0..<config.embedDim:
+      sum += xNorm[dim_i] * outputWeights[dim_i + vocab_i * config.embedDim]
+    result[vocab_i] = sum
+
+proc projectToVocabFromModel*(x: seq[float32], model: LLMModel): seq[float32] =
+  ## Convenience wrapper for projectToVocab using model
+  projectToVocab(x, model.outputNorm, model.outputWeights, model.config)
+
+# ==============================================================================
+# Full Forward Pass (uses modular components internally)
+# ==============================================================================
 
 proc forwardOneToken*(model: LLMModel, tokenId: int, verbose: bool = true): seq[float32] =
   ## Forward pass for a single token through all layers
   ## Returns logits [vocabSize]
+  ## Now uses modular components for distributed inference compatibility
 
   let config = model.config
   if verbose:
     echo "Forward pass for token ID: ", tokenId
     echo "  Processing through ", model.layers.len, " layers..."
 
-  # Step 1: Embedding lookup
-  var x = newSeq[float32](config.embedDim)
-  let embOffset = tokenId * config.embedDim
-  for i in 0..<config.embedDim:
-    x[i] = model.embeddings[embOffset + i]
+  # Step 1: Embedding lookup (using modular function)
+  var x = embedTokenFromModel(model, tokenId)
 
   if verbose:
     echo "  Embedding: [", x[0], ", ", x[1], ", ...]"
 
-  # Step 2: Pass through all transformer layers
-  for layerIdx, layer in model.layers:
-    if verbose and (layerIdx mod 5 == 0 or layerIdx == model.layers.len - 1):
-      echo "  Processing layer ", layerIdx, "..."
-
-    # Pre-attention norm
-    var xNorm = newSeq[float32](config.embedDim)
-    rmsnormImpl(cast[ptr UncheckedArray[float32]](addr x[0]),
-                cast[ptr UncheckedArray[float32]](addr layer.attnNorm[0]),
-                cast[ptr UncheckedArray[float32]](addr xNorm[0]),
-                config.embedDim, config.normEps)
-
-    # Attention
-    let attnOut = forwardAttention(xNorm, layer, config, 0)
-
-    # Residual connection #1
-    for i in 0..<config.embedDim:
-      x[i] = x[i] + attnOut[i]
-
-    # Pre-FFN norm
-    rmsnormImpl(cast[ptr UncheckedArray[float32]](addr x[0]),
-                cast[ptr UncheckedArray[float32]](addr layer.ffnNorm[0]),
-                cast[ptr UncheckedArray[float32]](addr xNorm[0]),
-                config.embedDim, config.normEps)
-
-    # FFN
-    let ffnOut = forwardFFN(xNorm, layer, config)
-
-    # Residual connection #2
-    for i in 0..<config.embedDim:
-      x[i] = x[i] + ffnOut[i]
-
-  # Step 3: Final norm
-  var xNorm = newSeq[float32](config.embedDim)
-  rmsnormImpl(cast[ptr UncheckedArray[float32]](addr x[0]),
-              cast[ptr UncheckedArray[float32]](addr model.outputNorm[0]),
-              cast[ptr UncheckedArray[float32]](addr xNorm[0]),
-              config.embedDim, config.normEps)
+  # Step 2: Pass through all transformer layers (using modular function)
+  x = forwardLayers(x, model.layers, config, startPos=0, verbose=verbose)
 
   if verbose:
-    echo "  After final norm: [", xNorm[0], ", ", xNorm[1], ", ...]"
+    echo "  After layers: [", x[0], ", ", x[1], ", ...]"
 
-  # Step 4: Output projection (LM head)
-  # output.weight is [vocabSize, embedDim]
-  result = newSeq[float32](config.vocabSize)
-
-  # Full matmul: result = xNorm @ outputWeights.T
-  for vocab_i in 0..<config.vocabSize:
-    var sum = 0.0'f32
-    for dim_i in 0..<config.embedDim:
-      sum += xNorm[dim_i] * model.outputWeights[vocab_i * config.embedDim + dim_i]
-    result[vocab_i] = sum
+  # Step 3 & 4: Final norm + output projection (using modular function)
+  result = projectToVocabFromModel(x, model)
 
   if verbose:
     # Find top-5 logits
@@ -551,6 +994,96 @@ proc generateSimple*(model: LLMModel, startToken: int = 1,
 
   return generate(model, @[startToken], maxTokens=numTokens,
                   temperature=0.8, topK=40)
+
+proc generateWithKVCache*(model: LLMModel, promptTokens: seq[int],
+                          maxTokens: int = 100,
+                          temperature: float32 = 0.7,
+                          topK: int = 40,
+                          eosToken: int = 2,
+                          debug: bool = false): seq[int] =
+  ## Generate tokens with KV-cache for coherent autoregressive generation
+  ## This maintains context from previous tokens for proper attention
+  ##
+  ## promptTokens: initial prompt as token IDs
+  ## maxTokens: maximum number of new tokens to generate
+  ## temperature: sampling temperature (0.1-2.0, default 0.7)
+  ## topK: number of top candidates for sampling (default 40)
+  ## eosToken: end-of-sequence token ID (default 2 for TinyLlama)
+  ## debug: enable debug output for attention scores
+  ## Returns: complete sequence (prompt + generated tokens)
+
+  result = promptTokens
+  var rng = initRand(42)  # Fixed seed for reproducibility
+  g_debugAttn = debug  # Enable debug if requested
+
+  let config = model.config
+  let headDim = config.embedDim div config.nHeads
+
+  # Create session KV cache
+  var cache = newSessionKVCache("gen-session", config.nHeadKV, headDim, config.maxSeqLen)
+
+  echo "Generating with KV cache..."
+  echo "  Prompt length: ", promptTokens.len, " tokens"
+  echo "  Max new tokens: ", maxTokens
+  echo "  Temperature: ", temperature
+  if debug:
+    echo "  Debug mode: ON"
+  echo ""
+
+  # Process prompt tokens to build KV cache (prefill phase)
+  echo "  Prefill phase: processing prompt..."
+  for pos, tokenId in promptTokens:
+    # Embedding lookup
+    var x = embedTokenFromModel(model, tokenId)
+
+    # Forward through all layers with KV cache
+    x = forwardLayersWithKVCache(x, model.layers, config, pos, cache, 0, false)
+
+    # We don't need logits for prompt tokens (except the last one)
+    if pos == promptTokens.len - 1:
+      let logits = projectToVocabFromModel(x, model)
+
+      # Sample first new token
+      let nextToken = if temperature < 0.01:
+                        sampleGreedy(logits)
+                      else:
+                        sampleTopK(logits, topK, temperature, rng)
+      result.add(nextToken)
+
+  echo "  Prefill complete, starting generation..."
+
+  # Generation phase: generate new tokens one by one
+  for step in 1..<maxTokens:
+    let pos = promptTokens.len + step - 1
+    let lastToken = result[^1]
+
+    # Check for EOS
+    if lastToken == eosToken:
+      echo "  EOS token reached at step ", step
+      break
+
+    # Embedding lookup
+    var x = embedTokenFromModel(model, lastToken)
+
+    # Forward through all layers with KV cache
+    x = forwardLayersWithKVCache(x, model.layers, config, pos, cache, 0, false)
+
+    # Project to vocabulary
+    let logits = projectToVocabFromModel(x, model)
+
+    # Sample next token
+    let nextToken = if temperature < 0.01:
+                      sampleGreedy(logits)
+                    else:
+                      sampleTopK(logits, topK, temperature, rng)
+
+    result.add(nextToken)
+
+    # Progress indicator
+    if step mod 10 == 0:
+      echo "  Generated ", step, " tokens..."
+
+  echo "Generation complete: ", result.len - promptTokens.len, " new tokens"
 
 # ==============================================================================
 # Exported API for Scatter
